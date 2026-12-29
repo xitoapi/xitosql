@@ -61,6 +61,27 @@ A row has `get_str`, `get_int`, `get_float`, `get_bool`, `get_bytes` and `is_nul
 
 ## Connections
 
+You can configure `Database` with keyword arguments or a connection URL:
+
+```python
+from xitosql import Database
+
+# Keyword arguments
+db = Database(host="127.0.0.1", port=3306, user="app", password="secret", database="shop")
+
+# Connection URL (positional or explicit from_url)
+db = Database("mysql://app:secret@127.0.0.1:3306/shop?pool_size=20&connect_timeout=5.0")
+db = Database.from_url("mysql://app:secret@127.0.0.1:3306/shop", pool_size=20)
+```
+
+URL format: `scheme[+driver]://[user[:password]@]host[:port][/database][?param=value&...]`
+
+- Supported schemes: `mysql://` and `mysql+libmysqlclient://` (default port `3306`, default user `root`). Unsupported dialects or drivers raise `ValueError`.
+- Enclose IPv6 addresses in brackets, for example `mysql://app:secret@[::1]:3306/shop`.
+- Supported query parameters: `pool_size`, `connect_timeout`, `query_timeout`. Unknown or invalid query parameters raise `ValueError`.
+- Explicit keyword arguments override values from the URL (for example `Database(url, password="override", pool_size=20)`).
+- Percent-encode reserved characters in usernames, passwords, database names, and query values (such as `@` as `%40`, `:` as `%3A`, `/` as `%2F`, `%` as `%25`, and `#` as `%23`).
+
 The pool opens connections when they are needed, up to `pool_size` (10), and serves requests in the order they came. Each worker has its own pool, so MySQL sees up to `pool_size` × workers connections.
 
 | Setting | Default | Limits |

@@ -310,6 +310,44 @@ async def test_one_query_at_a_time(db):
         assert len(await slow) == 1
         assert (await tx.fetch("SELECT 5 n"))[0].get_int("n") == 5
 
+def _percent_encode(text: str) -> str:
+    hex_digits = "0123456789ABCDEF"
+    out: list[str] = []
+    for b in text.encode():
+        code = int(b)
+        if ((65 <= code <= 90) or (97 <= code <= 122) or (48 <= code <= 57)
+                or code in (45, 46, 95, 126)):
+            out.append(chr(code))
+        else:
+            out.append("%" + hex_digits[code >> 4] + hex_digits[code & 15])
+    return "".join(out)
+
+async def test_url_connections():
+    port = int(os.getenv("DB_PORT", default="3306"))
+    password = os.getenv("DB_PASSWORD", default="")
+    encoded_pw = _percent_encode(password)
+    url = f"mysql://root:{encoded_pw}@{HOST}:{port}/xito_test?pool_size=2&connect_timeout=5.0&query_timeout=5.0"
+
+    db_direct = Database(url)
+    assert (await number(db_direct, "SELECT 11 n")) == 11
+    assert (await db_direct.fetch("SELECT DATABASE() d"))[0].get_str("d") == "xito_test"
+    db_direct.close()
+
+    db_from_url = Database.from_url(url)
+    assert (await number(db_from_url, "SELECT 22 n")) == 22
+    db_from_url.close()
+
+    driver_url = f"mysql+libmysqlclient://root:{encoded_pw}@{HOST}:{port}/xito_test?pool_size=2"
+    db_driver = Database.from_url(driver_url)
+    assert (await number(db_driver, "SELECT 33 n")) == 33
+    db_driver.close()
+
+    wrong_port_url = f"mysql://root:{encoded_pw}@{HOST}:1/wrong_db?pool_size=1"
+    db_override = Database(wrong_port_url, port=port, database="xito_test", pool_size=2)
+    assert (await number(db_override, "SELECT 44 n")) == 44
+    assert (await db_override.fetch("SELECT DATABASE() d"))[0].get_str("d") == "xito_test"
+    db_override.close()
+
 async def main():
     db = database()
     await db.execute("DROP TABLE IF EXISTS items, digits")
@@ -333,6 +371,7 @@ async def main():
     await test_cut_results()
     await test_cancelled()
     await test_one_query_at_a_time(db)
+    await test_url_connections()
     db.close()
     print("database_test ok")
 
