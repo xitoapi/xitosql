@@ -1,0 +1,38 @@
+[project]
+name = "xitosql"
+version = "0.1.0"
+description = "A non-blocking MySQL driver for Xito."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["codon", "xito", "mysql", "async", "driver"]
+authors = [{ name = "Bedram Tamang" }]
+requires-python = ">=3.10"
+dependencies = ["xito"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database :: Front-Ends",
+]
+
+[project.optional-dependencies]
+# To run the app on CPython. MySQL's default login needs cryptography.
+dev = ["aiomysql>=0.3.2", "cryptography"]
+
+[project.urls]
+Repository = "https://github.com/xitoapi/xitosql"
+Issues = "https://github.com/xitoapi/xitosql/issues"
+
+# Lets `xito build` find the package.
+[project.entry-points."xito.packages"]
+xitosql = "xitosql"
+
+[build-system]
+requires = ["uv_build>=0.8.14,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
