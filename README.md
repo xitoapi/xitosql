@@ -2,7 +2,7 @@
     <picture>
         <source media="(prefers-color-scheme: dark)" srcset="art/logo-dark.svg">
         <source media="(prefers-color-scheme: light)" srcset="art/logo-light.svg">
-        <img src="art/logo-light.svg" alt="FastAPI Startkit XitoSQL" width="480">
+        <img src="art/logo-light.svg" alt="XitoSQL" width="216">
     </picture>
 </p>
 
@@ -15,11 +15,11 @@
 
 ## Introduction
 
-xitosql is a compiled-only, non-blocking MySQL driver for [Xito](https://github.com/fastapi-startkit/xito), built on [Codon](https://docs.exaloop.io/) and MySQL's `libmysqlclient` non-blocking C API. It runs connection pooling, queries, result reads, and transactions asynchronously on Xito's event loop without blocking worker threads.
+XitoSQL is a compiled-only, non-blocking MySQL driver for [Xito](https://github.com/fastapi-startkit/xito), built on [Codon](https://docs.exaloop.io/) and MySQL's `libmysqlclient` non-blocking C API. It runs connection pooling, queries, result reads, and transactions asynchronously on Xito's event loop without blocking worker threads.
 
 ## Official Documentation
 
-Documentation for xitosql and Xito can be found on the [FastAPI Startkit website](https://fastapi-startkit.github.io/docs/xito).
+Documentation for XitoSQL and Xito can be found on the [FastAPI Startkit website](https://fastapi-startkit.github.io/docs/xito).
 
 ## Contributing
 
@@ -31,8 +31,8 @@ In order to ensure that the FastAPI Startkit community is welcoming to all, plea
 
 ## Security Vulnerabilities
 
-If you discover a security vulnerability within xitosql, please report it privately via [GitHub Security Advisories](https://github.com/xitoapi/xitosql/security/advisories/new) rather than opening a public issue. All security vulnerabilities will be promptly addressed.
+If you discover a security vulnerability within XitoSQL, please report it privately via [GitHub Security Advisories](https://github.com/xitoapi/xitosql/security/advisories/new) rather than opening a public issue. All security vulnerabilities will be promptly addressed.
 
 ## License
 
-xitosql is open-sourced software licensed under the [MIT license](LICENSE).
+XitoSQL is open-sourced software licensed under the [MIT license](LICENSE).
