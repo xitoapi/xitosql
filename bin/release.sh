@@ -1,20 +1,38 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+USAGE="Usage: ./bin/release.sh [--dry-run] [--patch|--minor|--major|patch|minor|major]"
 DRY_RUN=0
 BUMP_TYPE=""
 FILES=(pyproject.toml)
 fail() { echo "❌ $1" >&2; exit 1; }
 
+if [ $# -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+  echo "$USAGE"
+  exit 0
+fi
+
 for arg in "$@"; do
   case "$arg" in
-    --dry-run) DRY_RUN=1 ;;
-    --patch | --minor | --major)
-      [ -z "$BUMP_TYPE" ] || fail "Usage: ./bin/release.sh [--dry-run] [--patch|--minor|--major]"
-      BUMP_TYPE="${arg#--}"
+    --dry-run)
+      DRY_RUN=1
       ;;
-    *) fail "Usage: ./bin/release.sh [--dry-run] [--patch|--minor|--major]" ;;
+    --patch | patch)
+      [ -z "$BUMP_TYPE" ] || fail "$USAGE"
+      BUMP_TYPE="patch"
+      ;;
+    --minor | minor)
+      [ -z "$BUMP_TYPE" ] || fail "$USAGE"
+      BUMP_TYPE="minor"
+      ;;
+    --major | major)
+      [ -z "$BUMP_TYPE" ] || fail "$USAGE"
+      BUMP_TYPE="major"
+      ;;
+    *)
+      fail "$USAGE"
+      ;;
   esac
 done
 BUMP_TYPE=${BUMP_TYPE:-patch}
@@ -42,7 +60,10 @@ NOTES=$(git log --no-merges --pretty=format:"- %s" ${PREV_TAG:+"$PREV_TAG..HEAD"
 if [ "$DRY_RUN" = 1 ]; then
   echo "🔨 Building and checking the package..."
   rm -rf dist
-  uv build -q && uvx -q twine check --strict dist/* || fail "The package could not be built"
+  if ! { uv build -q && uvx -q twine check --strict dist/*; }; then
+    rm -rf dist
+    fail "The package could not be built"
+  fi
   rm -rf dist
   echo "✅ Dry run passed for v$VERSION (would bump ${FILES[*]}, commit, tag v$VERSION, push, upload to PyPI, and create GitHub release)"
   exit 0
