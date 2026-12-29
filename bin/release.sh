@@ -1,25 +1,36 @@
 #!/bin/bash
-# Releases a new version: tests, version bump, build, commit, tag, push, PyPI and GitHub release.
-# Usage: ./release.sh [patch|minor|major]    (default: patch)
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
-BUMP_TYPE=${1:-patch}
+DRY_RUN=0
+BUMP_TYPE=""
 FILES=(pyproject.toml)
 fail() { echo "❌ $1" >&2; exit 1; }
 
-case "$BUMP_TYPE" in
-  patch | minor | major) ;;
-  *) fail "Usage: ./release.sh [patch|minor|major]" ;;
-esac
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=1 ;;
+    --patch | --minor | --major)
+      [ -z "$BUMP_TYPE" ] || fail "Usage: ./bin/release.sh [--dry-run] [--patch|--minor|--major]"
+      BUMP_TYPE="${arg#--}"
+      ;;
+    *) fail "Usage: ./bin/release.sh [--dry-run] [--patch|--minor|--major]" ;;
+  esac
+done
+BUMP_TYPE=${BUMP_TYPE:-patch}
+
 VERSION=$(uv version --short --dry-run --bump "$BUMP_TYPE" | sed 's/.*=> //')
 
-echo "🚀 Releasing v$VERSION..."
-[ "$(git branch --show-current)" = main ] || fail "Switch to main first"
-[ -z "$(git status --porcelain)" ] || fail "Commit or remove your local changes first"
-gh auth status >/dev/null 2>&1 || fail "Log in to GitHub first: gh auth login"
-git fetch -q --tags origin main
-[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || fail "main differs from origin/main. Pull or push first"
+if [ "$DRY_RUN" = 1 ]; then
+  echo "🔍 Dry run for v$VERSION..."
+else
+  echo "🚀 Releasing v$VERSION..."
+  [ "$(git branch --show-current)" = main ] || fail "Switch to main first"
+  [ -z "$(git status --porcelain)" ] || fail "Commit or remove your local changes first"
+  gh auth status >/dev/null 2>&1 || fail "Log in to GitHub first: gh auth login"
+  git fetch -q --tags origin main
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || fail "main differs from origin/main. Pull or push first"
+fi
 ! git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null || fail "The tag v$VERSION already exists"
 
 echo "🧪 Running the tests..."
@@ -27,6 +38,15 @@ uv run python tests/run.py
 
 PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
 NOTES=$(git log --no-merges --pretty=format:"- %s" ${PREV_TAG:+"$PREV_TAG..HEAD"})
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "🔨 Building and checking the package..."
+  rm -rf dist
+  uv build -q && uvx -q twine check --strict dist/* || fail "The package could not be built"
+  rm -rf dist
+  echo "✅ Dry run passed for v$VERSION (would bump ${FILES[*]}, commit, tag v$VERSION, push, upload to PyPI, and create GitHub release)"
+  exit 0
+fi
 
 echo "🔨 Building the package..."
 uv version -q --frozen "$VERSION"
@@ -42,7 +62,6 @@ git commit -q -m "chore: release v$VERSION"
 git tag "v$VERSION"
 
 echo "⬆️  Pushing..."
-# Both or neither. If the push fails, undo the commit and tag so that you can run this again.
 if ! git push -q --atomic origin main "v$VERSION"; then
   git tag -d "v$VERSION" >/dev/null
   git reset -q --hard HEAD~1
