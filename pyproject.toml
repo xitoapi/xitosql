@@ -1,6 +1,6 @@
 [project]
 name = "xitosql"
-version = "0.1.0"
+version = "0.2.0"
 description = "A non-blocking MySQL driver for Xito."
 readme = "README.md"
 license = "MIT"
