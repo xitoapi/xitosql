@@ -59,18 +59,39 @@ _SHUT_RDWR: Literal[int] = 2
 # short always fits in an idle connection's send buffer, so it waits to read.
 _FITS_IN_SEND_BUFFER: Literal[int] = 8192
 _POLL_DELAY = 0.001
+_DUPLICATE_COLUMN: Literal[int] = -2
 
 class Reply:
     columns: Dict[str, int]
+    column_names: List[str]
     rows: List[List[Optional[bytes]]]
     affected_rows: int
     last_insert_id: int
 
     def __init__(self):
         self.columns = {}
+        self.column_names = []
         self.rows = []
         self.affected_rows = 0
         self.last_insert_id = 0
+
+    def _add_column(self, name: str):
+        index = len(self.column_names)
+        self.column_names.append(name)
+        if name in self.columns:
+            self.columns[name] = _DUPLICATE_COLUMN
+        else:
+            self.columns[name] = index
+
+    def _column_index(self, name: str) -> int:
+        index = self.columns.get(name, -1)
+        if index == _DUPLICATE_COLUMN:
+            raise ValueError(
+                f"duplicate column name '{name}'; use an SQL alias (AS ...) or positional index"
+            )
+        if index < 0:
+            raise KeyError(name)
+        return index
 
 def _copy(p: cobj, n: int) -> bytes:
     q = Ptr[byte](n)
@@ -79,9 +100,10 @@ def _copy(p: cobj, n: int) -> bytes:
 
 def _read(result: cobj, reply: Reply):
     width = int(mysql_num_fields(result))
+    reply.column_names = List[str](width)
     for i in range(width):
         # The name is the first member of MYSQL_FIELD.
-        reply.columns[str.from_ptr(mysql_fetch_field(result)[0])] = i
+        reply._add_column(str.from_ptr(mysql_fetch_field(result)[0]))
     reply.rows = List[List[Optional[bytes]]](int(mysql_num_rows(result)))
     row = mysql_fetch_row(result)
     while row:
