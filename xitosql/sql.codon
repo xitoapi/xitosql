@@ -1,8 +1,11 @@
 """Puts values into SQL. MySQL's client library cannot run prepared statements
 without blocking, so values are written into the statement as literals."""
 import math
+from typing import Optional
 
-def _literal(value, backslashes: bool):
+def _literal(value, backslashes: bool) -> str:
+    if isinstance(value, Optional):
+        return "NULL" if value is None else _literal(value.__val__(), backslashes)
     if value is None:
         return "NULL"
     elif isinstance(value, bool):
