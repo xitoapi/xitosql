@@ -1,6 +1,7 @@
 import asyncio
 import os
 import time
+from typing import List, Optional
 from xito.loop import IOLoop
 from xitosql import ConnectionLost, Database, MySQLError, MySQLTimeout
 
@@ -348,6 +349,57 @@ async def test_url_connections():
     assert (await db_override.fetch("SELECT DATABASE() d"))[0].get_str("d") == "xito_test"
     db_override.close()
 
+async def test_optional_params(db):
+    opt_int: Optional[int] = -7
+    opt_float: Optional[float] = 2.5
+    opt_str: Optional[str] = "it's \\ नेपाल 🎉"
+    opt_empty_str: Optional[str] = ""
+    opt_bytes: Optional[bytes] = b"\x00\xff'"
+    opt_bool: Optional[bool] = True
+    none_int: Optional[int] = None
+    none_str: Optional[str] = None
+    none_bytes: Optional[bytes] = None
+
+    rows = await db.fetch(
+        "SELECT ? i, ? f, ? s, ? e, ? b, ? t, ? ni, ? ns, ? nb",
+        opt_int, opt_float, opt_str, opt_empty_str, opt_bytes, opt_bool,
+        none_int, none_str, none_bytes,
+    )
+    row = rows[0]
+    assert row.get_int("i") == -7
+    assert row.get_float("f") == 2.5
+    assert row.get_str("s") == "it's \\ नेपाल 🎉"
+    assert row.get_str("e") == ""
+    assert row.get_bytes("b") == b"\x00\xff'"
+    assert row.get_bool("t")
+    assert row.is_null("ni") and row.is_null("ns") and row.is_null("nb")
+
+    await db.execute("TRUNCATE items")
+    first_name: Optional[str] = "alpha'\\"
+    first_body: Optional[str] = None
+    second_name: Optional[str] = None
+    second_body: Optional[str] = "beta"
+    r1 = await db.execute("INSERT INTO items (name, body) VALUES (?, ?)", first_name, first_body)
+    r2 = await db.execute("INSERT INTO items (name, body) VALUES (?, ?)", second_name, second_body)
+    assert r1.affected_rows == 1 and r2.affected_rows == 1
+
+    found = await db.fetch("SELECT id, name, body FROM items WHERE name = ? COLLATE utf8mb4_bin", first_name)
+    assert len(found) == 1
+    assert found[0].get_str("name") == "alpha'\\"
+    assert found[0].is_null("body")
+
+    opt_ids: Optional[List[int]] = [r1.last_insert_id, r2.last_insert_id]
+    assert (await number(db, "SELECT COUNT(*) n FROM items WHERE id IN (?)", opt_ids)) == 2
+
+    async with db.transaction() as tx:
+        await tx.execute("SET @old = @@sql_mode, SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')")
+        assert (await tx.fetch("SELECT ? s", first_name))[0].get_str("s") == "alpha'\\"
+        await tx.execute("SET SESSION sql_mode = @old")
+        await tx.execute("INSERT INTO items (name, body) VALUES (?, ?)", second_body, first_body)
+        await tx.commit()
+
+    assert (await number(db, "SELECT COUNT(*) n FROM items")) == 3
+
 async def main():
     db = database()
     await db.execute("DROP TABLE IF EXISTS items, digits")
@@ -357,6 +409,7 @@ async def main():
     await db.execute("INSERT INTO digits (n) VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)")
     await db.execute("CREATE PROCEDURE two_results() BEGIN SELECT 1 n; SELECT 2 n; END")
     await test_values(db)
+    await test_optional_params(db)
     await test_injection(db)
     await test_results(db)
     await test_large(db)
