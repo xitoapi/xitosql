@@ -1,0 +1,342 @@
+# Runs on CPython and compiled by Codon, against the MySQL in DB_HOST and DB_PORT.
+# SILENT_PORT accepts connections and never answers; CLOSED_PORT refuses them;
+# CUTTING_PORT leads to MySQL but cuts every other connection during a result.
+import asyncio
+import os
+import time
+from runner import run
+from xitosql import ConnectionLost, Database, MySQLError, MySQLTimeout
+
+HOST = os.getenv("DB_HOST", default="127.0.0.1")
+
+def database(pool_size: int = 4, port: str = "DB_PORT", password: str = "", connect_timeout: float = 5.0,
+             query_timeout: float = 5.0):
+    host = HOST if port == "DB_PORT" else "127.0.0.1"
+    return Database(host=host, port=int(os.getenv(port, default="0")),
+                    password=password if password else os.getenv("DB_PASSWORD", default=""),
+                    database="xito_test", pool_size=pool_size, connect_timeout=connect_timeout,
+                    query_timeout=query_timeout)
+
+async def number(db, sql: str, *args):
+    return (await db.fetch(sql, *args))[0].get_int("n")
+
+async def test_values(db):
+    rows = await db.fetch("SELECT ? i, ? f, ? s, ? b, ? t, ? z, CAST('1.50' AS DECIMAL(5,2)) d, "
+                          "CAST('2026-01-31 09:00:00' AS DATETIME) at", -5, 0.1, "नेपाल 🎉", b"\x00\xff'", True, None)
+    row = rows[0]
+    assert row.get_int("i") == -5
+    assert row.get_float("f") == 0.1
+    assert row.get_str("s") == "नेपाल 🎉"
+    assert row.get_bytes("b") == b"\x00\xff'"
+    assert row.get_bool("t")
+    assert row.is_null("z") and not row.is_null("i")
+    assert row.get_str("d") == "1.50"
+    assert row.get_str("at") == "2026-01-31 09:00:00"
+    try:
+        row.get_int("z")
+        assert False
+    except ValueError:
+        pass
+    try:
+        row.get_int("missing")
+        assert False
+    except KeyError:
+        pass
+    assert len(await db.fetch("SELECT 1 n FROM DUAL WHERE 1 = 0")) == 0
+
+async def test_injection(db):
+    await db.execute("DELETE FROM items")
+    hostile = ["' OR '1'='1", "\\' OR 1=1 -- ", "'; DROP TABLE items; -- ", "\\", "'", "''", "\\\\'", "a\x00b\n\r\x1a\"",
+               "?", "%s", "/*", "¿'"]
+    for text in hostile:
+        await db.execute("INSERT INTO items (name) VALUES (?)", text)
+        found = await db.fetch("SELECT name FROM items WHERE name = ? COLLATE utf8mb4_bin", text)
+        assert [r.get_str("name") for r in found] == [text]
+    assert (await number(db, "SELECT COUNT(*) n FROM items WHERE name IN (?)", hostile)) == len(hostile)
+    try:
+        await db.execute("DELETE FROM items; DELETE FROM items")
+        assert False
+    except MySQLError as e:
+        assert e.code == 1064
+    # The same with backslashes as ordinary characters.
+    async with db.transaction() as tx:
+        await tx.execute("SET @old = @@sql_mode, SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')")
+        for text in hostile:
+            assert (await tx.fetch("SELECT ? s", text))[0].get_str("s") == text
+        await tx.execute("SET SESSION sql_mode = @old")
+
+async def test_results(db):
+    await db.execute("TRUNCATE items")
+    done = await db.execute("INSERT INTO items (name) VALUES (?), (?)", "a", "b")
+    assert done.affected_rows == 2 and done.last_insert_id == 1
+    # Only rows that change are counted.
+    assert (await db.execute("UPDATE items SET name = ?", "a")).affected_rows == 1
+    assert (await number(db, "CALL two_results()")) == 1
+    assert (await number(db, "SELECT 3 n")) == 3
+
+async def test_large(db):
+    await db.execute("DELETE FROM items")
+    for size in (8000, 9000, 70000, 5000000):
+        text = "x'" * (size // 2)
+        await db.execute("INSERT INTO items (body) VALUES (?)", text)
+        rows = await db.fetch("SELECT body FROM items ORDER BY id DESC LIMIT 1")
+        assert rows[0].get_str("body") == text
+    rows = await db.fetch("SELECT a.n FROM digits a, digits b, digits c, digits d, digits e")
+    assert len(rows) == 100000
+
+async def test_errors_keep_the_connection():
+    db = database(1)
+    before = await number(db, "SELECT CONNECTION_ID() n")
+    try:
+        await db.fetch("SELECT * FROM missing")
+        assert False
+    except MySQLError as e:
+        assert e.code == 1146 and "missing" in str(e)
+    assert (await number(db, "SELECT CONNECTION_ID() n")) == before
+    db.close()
+    try:
+        await db.fetch("SELECT 1 n")
+        assert False
+    except MySQLError as e:
+        assert "closed" in str(e)
+
+async def test_transactions(db):
+    await db.execute("DELETE FROM items")
+    async with db.transaction() as tx:
+        await tx.execute("INSERT INTO items (name) VALUES (?)", "kept")
+        assert (await number(db, "SELECT COUNT(*) n FROM items")) == 0
+        await tx.commit()
+        try:
+            await tx.execute("INSERT INTO items (name) VALUES (?)", "late")
+            assert False
+        except MySQLError as e:
+            assert "not open" in str(e)
+    async with db.transaction() as tx:
+        await tx.execute("INSERT INTO items (name) VALUES (?)", "forgotten")
+    try:
+        async with db.transaction() as tx:
+            await tx.execute("INSERT INTO items (name) VALUES (?)", "failed")
+            raise ValueError("stop")
+    except ValueError:
+        pass
+    assert [r.get_str("name") for r in (await db.fetch("SELECT name FROM items"))] == ["kept"]
+
+async def lock_in_order(db, first: int, second: int):
+    """Returns whether MySQL chose this transaction to end the deadlock."""
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE digits SET m = m + 1 WHERE n = ?", first)
+        await asyncio.sleep(0.1)
+        try:
+            await tx.execute("UPDATE digits SET m = m + 1 WHERE n = ?", second)
+        except MySQLError as e:
+            assert e.code == 1213
+            try:
+                await tx.execute("INSERT INTO items (name) VALUES (?)", "outside")
+                assert False
+            except MySQLError as late:
+                assert "not open" in str(late)
+            return True
+        await tx.commit()
+    return False
+
+async def test_deadlock(db):
+    await db.execute("DELETE FROM items")
+    a = asyncio.create_task(lock_in_order(db, 1, 2))
+    b = asyncio.create_task(lock_in_order(db, 2, 1))
+    assert (await a) != (await b)
+    assert (await number(db, "SELECT COUNT(*) n FROM items")) == 0
+
+async def slow_id(db, order: list[int], i: int):
+    n = await number(db, "SELECT CONNECTION_ID() n FROM (SELECT SLEEP(0.02)) t")
+    order.append(i)
+    return n
+
+async def test_pool():
+    db = database(3)
+    order: list[int] = []
+    start = time.time()
+    tasks = [asyncio.create_task(slow_id(db, order, i)) for i in range(30)]
+    ids = {await t for t in tasks}
+    assert len(ids) == 3
+    # In parallel: one after another would take 0.6 seconds.
+    assert time.time() - start < 0.55
+    # Served in turn, give or take those that run together.
+    assert max([abs(order[i] - i) for i in range(30)]) <= 3
+    db.close()
+
+async def hold(db, seconds: float):
+    async with db.transaction() as tx:
+        await asyncio.sleep(seconds)
+
+async def test_pool_timeout():
+    db = database(1, connect_timeout=0.2)
+    holder = asyncio.create_task(hold(db, 0.5))
+    await asyncio.sleep(0.1)
+    start = time.time()
+    try:
+        await db.fetch("SELECT 1 n")
+        assert False
+    except MySQLTimeout as e:
+        assert "no free connection" in str(e)
+    assert 0.15 < time.time() - start < 0.35
+    await holder
+    assert (await number(db, "SELECT 2 n")) == 2
+    db.close()
+
+async def test_query_timeout():
+    db = database(1, query_timeout=0.3)
+    # An earlier query must not shorten the time of a later one.
+    assert (await number(db, "SELECT 1 n")) == 1
+    await asyncio.sleep(0.2)
+    assert (await number(db, "SELECT 1 n FROM (SELECT SLEEP(0.2)) t")) == 1
+    start = time.time()
+    try:
+        await db.fetch("SELECT SLEEP(3)")
+        assert False
+    except MySQLTimeout:
+        pass
+    assert 0.25 < time.time() - start < 0.6
+    assert (await number(db, "SELECT 1 n")) == 1
+    db.close()
+
+async def test_connect_failures():
+    silent = database(1, port="SILENT_PORT", connect_timeout=0.3)
+    start = time.time()
+    try:
+        await silent.fetch("SELECT 1 n")
+        assert False
+    except MySQLTimeout:
+        pass
+    assert 0.25 < time.time() - start < 0.6
+    closed = database(1, port="CLOSED_PORT", connect_timeout=0.3)
+    try:
+        await closed.fetch("SELECT 1 n")
+        assert False
+    except ConnectionLost as e:
+        assert e.code == 2003
+    assert time.time() - start < 1.2
+    denied = database(1, password="wrong")
+    start = time.time()
+    for _ in range(3):
+        try:
+            await denied.fetch("SELECT 1 n")
+            assert False
+        except MySQLError as e:
+            assert e.code == 1045
+    assert time.time() - start < 1.0
+
+async def kill_later(db, connection: int):
+    await asyncio.sleep(0.2)
+    await db.execute("KILL ?", connection)
+
+async def test_lost_connections(db):
+    victim = database(1)
+    # While idle: nothing was sent yet, so a write is safe too.
+    await db.execute("DELETE FROM items")
+    await db.execute("KILL ?", await number(victim, "SELECT CONNECTION_ID() n"))
+    await asyncio.sleep(0.1)
+    assert (await victim.execute("INSERT INTO items (name) VALUES (?)", "once")).affected_rows == 1
+    await db.execute("KILL ?", await number(victim, "SELECT CONNECTION_ID() n"))
+    await asyncio.sleep(0.1)
+    async with victim.transaction() as tx:
+        await tx.execute("INSERT INTO items (name) VALUES (?)", "twice")
+        await tx.commit()
+    assert (await number(db, "SELECT COUNT(*) n FROM items")) == 2
+    # During a read: runs again.
+    old = await number(victim, "SELECT CONNECTION_ID() n")
+    killer = asyncio.create_task(kill_later(db, old))
+    assert (await number(victim, "SELECT CONNECTION_ID() n FROM (SELECT SLEEP(0.5)) t")) != old
+    await killer
+    # During a write: nobody can tell whether it ran, so it is an error.
+    killer = asyncio.create_task(kill_later(db, await number(victim, "SELECT CONNECTION_ID() n")))
+    try:
+        await victim.execute("INSERT INTO items (name) SELECT 'x' FROM (SELECT SLEEP(0.5)) t")
+        assert False
+    except ConnectionLost:
+        pass
+    await killer
+    # In a transaction: a new connection would not have its earlier statements.
+    try:
+        async with victim.transaction() as tx:
+            killer = asyncio.create_task(kill_later(db, (await tx.fetch("SELECT CONNECTION_ID() n"))[0].get_int("n")))
+            await tx.fetch("SELECT SLEEP(0.5)")
+            assert False
+    except ConnectionLost:
+        pass
+    await killer
+    assert (await number(victim, "SELECT 7 n")) == 7
+    victim.close()
+
+async def test_cut_results():
+    # Never fewer rows: either all of them or an error.
+    many = "SELECT a.n FROM digits a, digits b, digits c, digits d"
+    for _ in range(10):
+        db = database(1, port="CUTTING_PORT")
+        assert len(await db.fetch(many)) == 10000
+        db.close()
+        db = database(1, port="CUTTING_PORT")
+        try:
+            async with db.transaction() as tx:
+                await tx.fetch(many)
+                assert False
+        except ConnectionLost:
+            pass
+        assert len(await db.fetch(many)) == 10000
+        db.close()
+
+async def test_cancelled():
+    db = database(1)
+    for query in ("SELECT SLEEP(2) n", "SELECT 1 n"):
+        holder = asyncio.create_task(hold(db, 0.1)) if query == "SELECT 1 n" else asyncio.create_task(hold(db, 0.0))
+        await asyncio.sleep(0.05)
+        task = asyncio.create_task(number(db, query))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        try:
+            await task
+            assert False
+        except asyncio.CancelledError:
+            pass
+        await holder
+        assert (await number(db, "SELECT 4 n")) == 4
+    db.close()
+
+async def test_one_query_at_a_time(db):
+    async with db.transaction() as tx:
+        slow = asyncio.create_task(tx.fetch("SELECT SLEEP(0.1) n"))
+        await asyncio.sleep(0.03)
+        try:
+            await tx.fetch("SELECT 1 n")
+            assert False
+        except RuntimeError as e:
+            assert "in use" in str(e)
+        assert len(await slow) == 1
+        assert (await tx.fetch("SELECT 5 n"))[0].get_int("n") == 5
+
+async def main():
+    db = database()
+    await db.execute("DROP TABLE IF EXISTS items, digits")
+    await db.execute("DROP PROCEDURE IF EXISTS two_results")
+    await db.execute("CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100), body LONGTEXT)")
+    await db.execute("CREATE TABLE digits (n INT PRIMARY KEY, m INT NOT NULL DEFAULT 0)")
+    await db.execute("INSERT INTO digits (n) VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)")
+    await db.execute("CREATE PROCEDURE two_results() BEGIN SELECT 1 n; SELECT 2 n; END")
+    await test_values(db)
+    await test_injection(db)
+    await test_results(db)
+    await test_large(db)
+    await test_errors_keep_the_connection()
+    await test_transactions(db)
+    await test_deadlock(db)
+    await test_pool()
+    await test_pool_timeout()
+    await test_query_timeout()
+    await test_connect_failures()
+    await test_lost_connections(db)
+    await test_cut_results()
+    await test_cancelled()
+    await test_one_query_at_a_time(db)
+    db.close()
+    print("database_test ok")
+
+run(main())

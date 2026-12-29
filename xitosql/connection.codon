@@ -1,0 +1,260 @@
+# A connection in the compiled app, through MySQL's own client library.
+import asyncio
+import os
+import internal.static as static
+from internal.dlopen import c_dlopen, RTLD_NOW, RTLD_LOCAL
+from internal.types.error import _errno
+from xito.loop import running_loop
+from xito.sockets import EAGAIN
+from .errors import ConnectionLost, MySQLError, MySQLTimeout, mysql_error as _error
+
+def _find_library() -> str:
+    chosen = os.getenv("XITOSQL_LIBRARY", default="")
+    if chosen:
+        return chosen
+    names: List[str] = []
+    if static.platform() == "darwin":
+        for prefix in ("/opt/homebrew/opt/mysql-client", "/opt/homebrew/opt/mysql", "/usr/local/mysql"):
+            names.append(prefix + "/lib/libmysqlclient.dylib")
+    else:
+        names = ["libmysqlclient.so.24", "libmysqlclient.so.21", "libmysqlclient.so"]
+    for name in names:
+        if c_dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL):
+            return name
+    raise RuntimeError("MySQL's client library, libmysqlclient, was not found. Install it, or set "
+                       "XITOSQL_LIBRARY to its path")
+
+LIB = _find_library()
+from C import LIB.mysql_init(cobj) -> cobj
+from C import LIB.mysql_options(cobj, i32, cobj) -> i32
+from C import LIB.mysql_real_connect_nonblocking(cobj, cobj, cobj, cobj, cobj, u32, cobj, u64) -> i32
+from C import LIB.mysql_real_query_nonblocking(cobj, cobj, u64) -> i32
+from C import LIB.mysql_store_result_nonblocking(cobj, Ptr[cobj]) -> i32
+from C import LIB.mysql_next_result_nonblocking(cobj) -> i32
+from C import LIB.mysql_more_results(cobj) -> bool
+from C import LIB.mysql_num_fields(cobj) -> u32
+from C import LIB.mysql_num_rows(cobj) -> u64
+from C import LIB.mysql_fetch_field(cobj) -> Ptr[cobj]
+from C import LIB.mysql_fetch_row(cobj) -> Ptr[cobj]
+from C import LIB.mysql_fetch_lengths(cobj) -> Ptr[u64]
+from C import LIB.mysql_free_result(cobj) -> None
+from C import LIB.mysql_affected_rows(cobj) -> u64
+from C import LIB.mysql_insert_id(cobj) -> u64
+from C import LIB.mysql_real_escape_string_quote(cobj, cobj, cobj, u64, byte) -> u64
+from C import LIB.mysql_errno(cobj) -> u32
+from C import LIB.mysql_error(cobj) -> cobj
+from C import LIB.mysql_close(cobj) -> None
+from C import recv(i32, cobj, int, i32) -> int
+from C import shutdown(i32, i32) -> i32
+
+_NOT_READY: Literal[int] = 1
+_FAILED: Literal[int] = 2
+_NO_MORE_RESULTS: Literal[int] = 3
+_SET_CHARSET: Literal[int] = 7
+_PROTOCOL: Literal[int] = 9
+_PROTOCOL_TCP: Literal[int] = 1
+_MSG_PEEK: Literal[int] = 2
+_SHUT_RDWR: Literal[int] = 2
+
+# The library does not say whether it waits to read or to write. A statement this
+# short always fits in an idle connection's send buffer, so it waits to read.
+_FITS_IN_SEND_BUFFER: Literal[int] = 8192
+_POLL_DELAY = 0.001
+
+class Reply:
+    columns: Dict[str, int]
+    rows: List[List[Optional[bytes]]]
+    affected_rows: int
+    last_insert_id: int
+
+    def __init__(self):
+        self.columns = {}
+        self.rows = []
+        self.affected_rows = 0
+        self.last_insert_id = 0
+
+def _copy(p: cobj, n: int) -> bytes:
+    q = Ptr[byte](n)
+    bytes.memcpy(q, p, n)
+    return bytes(q, n)
+
+def _read(result: cobj, reply: Reply):
+    width = int(mysql_num_fields(result))
+    for i in range(width):
+        # The name is the first member of MYSQL_FIELD.
+        reply.columns[str.from_ptr(mysql_fetch_field(result)[0])] = i
+    reply.rows = List[List[Optional[bytes]]](int(mysql_num_rows(result)))
+    row = mysql_fetch_row(result)
+    while row:
+        lengths = mysql_fetch_lengths(result)
+        values = List[Optional[bytes]](width)
+        for i in range(width):
+            values.append(_copy(row[i], int(lengths[i])) if row[i] else None)
+        reply.rows.append(values)
+        row = mysql_fetch_row(result)
+
+class Connection:
+    # False while a query runs, and for good if it did not finish.
+    ready: bool
+    _mysql: cobj
+    _closed: bool
+    _deadline: float
+    _timer_set: bool
+    _expired: bool
+
+    def __init__(self, mysql: cobj):
+        self.ready = True
+        self._mysql = mysql
+        self._closed = False
+        self._deadline = 0.0
+        self._timer_set = False
+        self._expired = False
+
+    def _fd(self) -> int:
+        # MYSQL starts with five pointers and then the socket. The first pointer
+        # is null once the library has closed the socket.
+        if self._closed or not Ptr[cobj](self._mysql)[0]:
+            return -1
+        return int(Ptr[i32](self._mysql + 40)[0])
+
+    def usable(self) -> bool:
+        """Whether MySQL has kept this idle connection open."""
+        fd = self._fd()
+        if fd < 0:
+            return False
+        # Anything to read here is the end of the connection, or an error that
+        # announces it.
+        one = Ptr[byte](1)
+        return recv(i32(fd), one, 1, i32(_MSG_PEEK)) < 0 and _errno() == EAGAIN
+
+    def backslash_escapes(self) -> bool:
+        # The library knows the session's mode, and doubles a backslash if needed.
+        out = Ptr[byte](3)
+        return int(mysql_real_escape_string_quote(self._mysql, out, "\\".c_str(), u64(1), "'"._ptr[0])) == 2
+
+    def _start_timer(self, timeout: float):
+        # One timer that is set again when it fires early, because Codon keeps a
+        # cancelled timer until its time comes.
+        loop = asyncio.get_running_loop()
+        self._deadline = loop.time() + timeout
+        if not self._timer_set:
+            self._timer_set = True
+            loop.call_later(timeout, self._check_deadline)
+
+    def _check_deadline(self):
+        self._timer_set = False
+        if self.ready or self._closed:
+            return
+        loop = asyncio.get_running_loop()
+        left = self._deadline - loop.time()
+        if left > 0.0:
+            self._timer_set = True
+            loop.call_later(left, self._check_deadline)
+        else:
+            self._expired = True
+            fd = self._fd()
+            if fd >= 0:
+                running_loop().forget(fd)
+
+    async def _wait(self, poll: bool, timeout: float):
+        if poll:
+            await asyncio.sleep(_POLL_DELAY)
+        else:
+            await running_loop().wait_readable(self._fd())
+        if self._expired:
+            self.close()
+            raise MySQLTimeout(f"no answer within {timeout} seconds")
+
+    def _check(self, status: int):
+        # The library reports a result that was cut off as complete, without rows,
+        # and only the error number tells.
+        if status == _FAILED or int(mysql_errno(self._mysql)):
+            error = _error(str.from_ptr(mysql_error(self._mysql)), int(mysql_errno(self._mysql)))
+            self.ready = not isinstance(error, ConnectionLost)
+            raise error
+
+    async def query(self, sql: str, timeout: float):
+        if not self.ready:
+            raise RuntimeError("the connection is in use or lost")
+        self.ready = False
+        self._start_timer(timeout)
+        data = sql.encode()
+        text, size = data._ptr, u64(len(data))
+        poll = len(data) > _FITS_IN_SEND_BUFFER
+        status = int(mysql_real_query_nonblocking(self._mysql, text, size))
+        while status == _NOT_READY:
+            await self._wait(poll, timeout)
+            status = int(mysql_real_query_nonblocking(self._mysql, text, size))
+        self._check(status)
+        reply = Reply()
+        first = True
+        while True:
+            slot = Ptr[cobj](1)
+            slot[0] = cobj()
+            status = int(mysql_store_result_nonblocking(self._mysql, slot))
+            while status == _NOT_READY:
+                await self._wait(False, timeout)
+                status = int(mysql_store_result_nonblocking(self._mysql, slot))
+            self._check(status)
+            if first:
+                if slot[0]:
+                    _read(slot[0], reply)
+                reply.affected_rows = int(mysql_affected_rows(self._mysql))
+                reply.last_insert_id = int(mysql_insert_id(self._mysql))
+                first = False
+            if slot[0]:
+                mysql_free_result(slot[0])
+            # A stored procedure sends more results. They must be read before the
+            # connection can be used again.
+            if not mysql_more_results(self._mysql):
+                break
+            status = int(mysql_next_result_nonblocking(self._mysql))
+            while status == _NOT_READY:
+                await self._wait(False, timeout)
+                status = int(mysql_next_result_nonblocking(self._mysql))
+            self._check(status)
+        self.ready = True
+        return reply
+
+    def close(self):
+        if self._closed:
+            return
+        fd = self._fd()
+        if fd >= 0:
+            running_loop().forget(fd)
+            if not self.ready:
+                # Closing says goodbye to the server, which must not wait for one
+                # that has stopped answering.
+                shutdown(i32(fd), i32(_SHUT_RDWR))
+        self.ready = False
+        self._closed = True
+        mysql_close(self._mysql)
+
+async def connect(host: str, port: int, user: str, password: str, database: str, timeout: float):
+    mysql = mysql_init(cobj())
+    protocol = u32(_PROTOCOL_TCP)
+    mysql_options(mysql, i32(_PROTOCOL), __ptr__(protocol).as_byte())
+    mysql_options(mysql, i32(_SET_CHARSET), "utf8mb4".c_str())
+    address, name, secret = host.c_str(), user.c_str(), password.c_str()
+    schema = database.c_str() if database else cobj()
+    conn = Connection(mysql)
+    conn.ready = False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    connected = False
+    try:
+        while True:
+            status = int(mysql_real_connect_nonblocking(mysql, address, name, secret, schema, u32(port),
+                                                        cobj(), u64(0)))
+            if status != _NOT_READY:
+                break
+            if loop.time() >= deadline:
+                raise MySQLTimeout(f"could not connect to {host}:{port} within {timeout:.1f} seconds")
+            await asyncio.sleep(_POLL_DELAY)
+        conn._check(status)
+        conn.ready = True
+        connected = True
+        return conn
+    finally:
+        if not connected:
+            conn.close()
