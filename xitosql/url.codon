@@ -1,0 +1,333 @@
+import math
+from typing import Optional
+
+class DatabaseURL:
+    dialect: str
+    driver: Optional[str]
+    user: Optional[str]
+    password: Optional[str]
+    host: str
+    port: Optional[int]
+    database: Optional[str]
+    options: dict[str, str]
+
+    def __init__(self, dialect: str, driver: Optional[str], user: Optional[str],
+                 password: Optional[str], host: str, port: Optional[int],
+                 database: Optional[str], options: dict[str, str]):
+        self.dialect = dialect
+        self.driver = driver
+        self.user = user
+        self.password = password
+        self.host = host
+        self.port = port
+        self.database = database
+        self.options = options
+
+class DialectSpec:
+    name: str
+    default_port: int
+    default_user: str
+    drivers: list[str]
+
+    def __init__(self, name: str, default_port: int, default_user: str, drivers: list[str]):
+        self.name = name
+        self.default_port = default_port
+        self.default_user = default_user
+        self.drivers = drivers
+
+    def default_driver(self) -> str:
+        return self.drivers[0]
+
+    def supports_driver(self, driver: str) -> bool:
+        return driver in self.drivers
+
+class DatabaseConfig:
+    dialect: str
+    driver: str
+    host: str
+    port: int
+    user: str
+    password: str
+    database: str
+    pool_size: int
+    connect_timeout: float
+    query_timeout: float
+
+    def __init__(self, dialect: str, driver: str, host: str, port: int, user: str,
+                 password: str, database: str, pool_size: int,
+                 connect_timeout: float, query_timeout: float):
+        self.dialect = dialect
+        self.driver = driver
+        self.host = host
+        self.port = port
+        self.user = user
+        self.password = password
+        self.database = database
+        self.pool_size = pool_size
+        self.connect_timeout = connect_timeout
+        self.query_timeout = query_timeout
+
+_DIALECTS: dict[str, DialectSpec] = {
+    "mysql": DialectSpec("mysql", 3306, "root", ["libmysqlclient"]),
+}
+
+def _hex_value(code: int) -> int:
+    if 48 <= code <= 57:
+        return code - 48
+    if 65 <= code <= 70:
+        return code - 55
+    if 97 <= code <= 102:
+        return code - 87
+    return -1
+
+def percent_decode(text: str) -> str:
+    if "%" not in text:
+        return text
+    raw = text.encode()
+    out = bytearray()
+    i = 0
+    end = len(raw)
+    while i < end:
+        if raw[i] == 37:
+            if i + 2 >= end:
+                raise ValueError("invalid percent-encoding in database URL")
+            hi = _hex_value(int(raw[i + 1]))
+            lo = _hex_value(int(raw[i + 2]))
+            if hi < 0 or lo < 0:
+                raise ValueError("invalid percent-encoding in database URL")
+            out.append((hi << 4) | lo)
+            i += 3
+        else:
+            out.append(raw[i])
+            i += 1
+    try:
+        return bytes(out).decode()
+    except Exception:
+        raise ValueError("invalid UTF-8 in percent-encoded database URL")
+
+def _is_scheme_start(ch: str) -> bool:
+    code = ord(ch)
+    return (65 <= code <= 90) or (97 <= code <= 122)
+
+def _is_scheme_char(ch: str) -> bool:
+    code = ord(ch)
+    return (65 <= code <= 90) or (97 <= code <= 122) or (48 <= code <= 57) or ch == "." or ch == "-"
+
+def _is_driver_char(ch: str) -> bool:
+    return _is_scheme_char(ch) or ch == "_"
+
+def _parse_scheme(raw_scheme: str) -> tuple[str, Optional[str]]:
+    if not raw_scheme:
+        raise ValueError("missing scheme in database URL")
+    plus = raw_scheme.find("+")
+    if plus >= 0:
+        if raw_scheme.find("+", plus + 1) >= 0:
+            raise ValueError(f"invalid scheme in database URL: '{raw_scheme}'")
+        raw_dialect = raw_scheme[:plus]
+        raw_driver = raw_scheme[plus + 1:]
+        if not raw_driver:
+            raise ValueError(f"missing driver after '+' in database URL scheme: '{raw_scheme}'")
+        for ch in raw_driver:
+            if not _is_driver_char(ch):
+                raise ValueError(f"invalid driver in database URL scheme: '{raw_scheme}'")
+        driver: Optional[str] = raw_driver.lower()
+    else:
+        raw_dialect = raw_scheme
+        driver = None
+    if not raw_dialect or not _is_scheme_start(raw_dialect[0]):
+        raise ValueError(f"invalid scheme in database URL: '{raw_scheme}'")
+    for ch in raw_dialect[1:]:
+        if not _is_scheme_char(ch):
+            raise ValueError(f"invalid scheme in database URL: '{raw_scheme}'")
+    return raw_dialect.lower(), driver
+
+def _parse_port(raw_port: str) -> int:
+    if not raw_port:
+        raise ValueError("empty port in database URL")
+    for ch in raw_port:
+        code = ord(ch)
+        if code < 48 or code > 57:
+            raise ValueError(f"invalid port in database URL: '{raw_port}'")
+    port = int(raw_port)
+    if port < 1 or port > 65535:
+        raise ValueError(f"port out of range (1-65535) in database URL: {port}")
+    return port
+
+def _parse_host_port(hostport: str) -> tuple[str, Optional[int]]:
+    if not hostport:
+        raise ValueError("missing host in database URL")
+    if hostport[0] == "[":
+        close = hostport.find("]")
+        if close < 0:
+            raise ValueError("unclosed IPv6 bracket in database URL")
+        host = hostport[1:close]
+        if not host:
+            raise ValueError("empty IPv6 host in database URL")
+        tail = hostport[close + 1:]
+        if not tail:
+            port: Optional[int] = None
+        elif tail[0] == ":":
+            port = _parse_port(tail[1:])
+        else:
+            raise ValueError(f"invalid IPv6 host in database URL: '{hostport}'")
+    else:
+        if "[" in hostport or "]" in hostport:
+            raise ValueError(f"invalid brackets in host: '{hostport}'")
+        colon = hostport.find(":")
+        if colon >= 0:
+            if hostport.find(":", colon + 1) >= 0:
+                raise ValueError("invalid host/port in database URL; enclose IPv6 addresses in brackets")
+            host = hostport[:colon]
+            port = _parse_port(hostport[colon + 1:])
+        else:
+            host = hostport
+            port = None
+        if not host:
+            raise ValueError("missing host in database URL")
+    for ch in host:
+        if ord(ch) <= 32:
+            raise ValueError(f"invalid whitespace in host: '{host}'")
+    return host, port
+
+def _parse_query(query: str) -> dict[str, str]:
+    options: dict[str, str] = {}
+    if not query:
+        return options
+    for part in query.split("&"):
+        if not part:
+            raise ValueError("empty query parameter in database URL")
+        eq = part.find("=")
+        if eq <= 0:
+            raise ValueError(f"invalid query parameter in database URL: '{part}'")
+        key = percent_decode(part[:eq])
+        val = percent_decode(part[eq + 1:])
+        if not key:
+            raise ValueError("empty query parameter name in database URL")
+        options[key] = val
+    return options
+
+def parse_url(url: str) -> DatabaseURL:
+    sep = url.find("://")
+    if sep < 0:
+        raise ValueError("invalid database URL: missing '://'")
+    if "#" in url:
+        raise ValueError("invalid database URL: fragments ('#') are not supported; percent-encode '#' as '%23'")
+    dialect, driver = _parse_scheme(url[:sep])
+    rest = url[sep + 3:]
+
+    qmark = rest.find("?")
+    if qmark >= 0:
+        authority_and_path = rest[:qmark]
+        options = _parse_query(rest[qmark + 1:])
+    else:
+        authority_and_path = rest
+        options = {}
+
+    slash = authority_and_path.find("/")
+    if slash >= 0:
+        authority = authority_and_path[:slash]
+        raw_path = authority_and_path[slash + 1:]
+        if "/" in raw_path:
+            raise ValueError("invalid database name in URL: unexpected '/'; percent-encode '/' as '%2F'")
+        database: Optional[str] = percent_decode(raw_path) if raw_path else None
+    else:
+        authority = authority_and_path
+        database = None
+
+    at = authority.rfind("@")
+    if at >= 0:
+        userinfo = authority[:at]
+        hostport = authority[at + 1:]
+        colon = userinfo.find(":")
+        if colon >= 0:
+            user: Optional[str] = percent_decode(userinfo[:colon])
+            password: Optional[str] = percent_decode(userinfo[colon + 1:])
+        else:
+            user = percent_decode(userinfo)
+            password = None
+    else:
+        user = None
+        password = None
+        hostport = authority
+
+    host, port = _parse_host_port(hostport)
+    return DatabaseURL(dialect, driver, user, password, host, port, database, options)
+
+def resolve_dialect(dialect: str, driver: Optional[str] = None) -> tuple[DialectSpec, str]:
+    if dialect not in _DIALECTS:
+        supported = ", ".join([f"'{name}'" for name in _DIALECTS.keys()])
+        raise ValueError(f"unsupported database dialect '{dialect}' (supported: {supported})")
+    spec = _DIALECTS[dialect]
+    resolved: str = driver if driver is not None else spec.default_driver()
+    if not spec.supports_driver(resolved):
+        supported_drivers = ", ".join([f"'{name}'" for name in spec.drivers])
+        raise ValueError(f"unsupported driver '{resolved}' for dialect '{dialect}' (supported: {supported_drivers})")
+    return spec, resolved
+
+def _parse_positive_int(raw: str, name: str) -> int:
+    if not raw:
+        raise ValueError(f"invalid {name} in database URL: '{raw}'")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"invalid {name} in database URL: '{raw}'")
+    if value < 1:
+        raise ValueError(f"{name} must be at least 1")
+    return value
+
+def _parse_positive_float(raw: str, name: str) -> float:
+    if not raw:
+        raise ValueError(f"invalid {name} in database URL: '{raw}'")
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"invalid {name} in database URL: '{raw}'")
+    if math.isnan(value) or math.isinf(value) or value <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return value
+
+def resolve_url(url: str, host: Optional[str] = None, port: Optional[int] = None,
+                user: Optional[str] = None, password: Optional[str] = None,
+                database: Optional[str] = None, pool_size: Optional[int] = None,
+                connect_timeout: Optional[float] = None,
+                query_timeout: Optional[float] = None) -> DatabaseConfig:
+    parsed = parse_url(url)
+    spec, resolved_driver = resolve_dialect(parsed.dialect, parsed.driver)
+
+    opt_pool_size = 10
+    opt_connect_timeout = 5.0
+    opt_query_timeout = 30.0
+    for key, val in parsed.options.items():
+        if key == "pool_size":
+            opt_pool_size = _parse_positive_int(val, "pool_size")
+        elif key == "connect_timeout":
+            opt_connect_timeout = _parse_positive_float(val, "connect_timeout")
+        elif key == "query_timeout":
+            opt_query_timeout = _parse_positive_float(val, "query_timeout")
+        else:
+            raise ValueError(f"unknown query parameter '{key}' in database URL")
+
+    final_host = host if host is not None else parsed.host
+    final_port = port if port is not None else (parsed.port if parsed.port is not None else spec.default_port)
+    final_user = user if user is not None else (parsed.user if parsed.user is not None else spec.default_user)
+    final_password = password if password is not None else (parsed.password if parsed.password is not None else "")
+    final_database = database if database is not None else (parsed.database if parsed.database is not None else "")
+    final_pool_size = pool_size if pool_size is not None else opt_pool_size
+    final_connect_timeout = connect_timeout if connect_timeout is not None else opt_connect_timeout
+    final_query_timeout = query_timeout if query_timeout is not None else opt_query_timeout
+
+    if final_pool_size < 1:
+        raise ValueError("pool_size must be at least 1")
+
+    return DatabaseConfig(
+        dialect=spec.name,
+        driver=resolved_driver,
+        host=final_host,
+        port=final_port,
+        user=final_user,
+        password=final_password,
+        database=final_database,
+        pool_size=final_pool_size,
+        connect_timeout=final_connect_timeout,
+        query_timeout=final_query_timeout,
+    )
