@@ -1,4 +1,10 @@
-<h1 align="center">xitosql</h1>
+<p align="center">
+    <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="art/logo-dark.svg">
+        <source media="(prefers-color-scheme: light)" srcset="art/logo-light.svg">
+        <img src="art/logo-light.svg" alt="FastAPI Startkit XitoSQL" width="480">
+    </picture>
+</p>
 
 <p align="center">
     <a href="https://github.com/fastapi-startkit/xito"><img src="https://img.shields.io/badge/framework-Xito-blue.svg" alt="Xito"></a>
