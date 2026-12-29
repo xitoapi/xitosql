@@ -1,5 +1,0 @@
-from xito.loop import IOLoop
-from ..xitosql.sql import bind, is_read
-
-def run(coro):
-    IOLoop().run(coro)

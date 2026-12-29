@@ -1,10 +1,3 @@
-"""Runs every test against the MySQL in DB_HOST, DB_PORT and DB_PASSWORD (user root).
-
-Use the Python that Xito and `xitosql[dev]` are installed in. DB_RESTART is a
-command that restarts that MySQL, for example `docker restart mysql`; without it
-the restart test is skipped.
-"""
-import asyncio
 import http.client
 import os
 import pathlib
@@ -15,26 +8,17 @@ import sys
 import tempfile
 import threading
 import time
-import warnings
-
-import aiomysql
 
 TESTS = pathlib.Path(__file__).resolve().parent
 XITO = pathlib.Path(sys.executable).parent / "xito"
-DB = {"host": os.environ.setdefault("DB_HOST", "127.0.0.1"), "port": int(os.environ.setdefault("DB_PORT", "3306")),
-      "password": os.environ.setdefault("DB_PASSWORD", ""), "user": "root", "autocommit": True}
+DB_HOST = os.environ.setdefault("DB_HOST", "127.0.0.1")
+DB_PORT = int(os.environ.setdefault("DB_PORT", "3306"))
+os.environ.setdefault("DB_PASSWORD", "")
 
 
-def sql(*statements):
-    async def run():
-        conn = await aiomysql.connect(**DB)
-        async with conn.cursor() as cursor:
-            for statement in statements:
-                await cursor.execute(statement)
-            rows = await cursor.fetchall()
-        await conn.ensure_closed()
-        return rows
-    return asyncio.run(run())
+def sql(helper, *statements):
+    output = subprocess.check_output([helper, *statements], text=True, timeout=60)
+    return [int(line) for line in output.splitlines() if line]
 
 
 def free_port():
@@ -44,8 +28,6 @@ def free_port():
 
 
 def cutting_proxy():
-    """Passes connections on to MySQL, but cuts every other one in the middle of a
-    large result, at different places. Returns its port."""
     server = socket.create_server(("127.0.0.1", 0))
 
     def copy(source, target, limit):
@@ -65,7 +47,7 @@ def cutting_proxy():
         count = 0
         while True:
             client = server.accept()[0]
-            mysql = socket.create_connection((DB["host"], DB["port"]))
+            mysql = socket.create_connection((DB_HOST, DB_PORT))
             limit = 6000 + count * 997 % 40000 if count % 2 == 0 else 1 << 40
             count += 1
             threading.Thread(target=copy, args=(client, mysql, 1 << 40), daemon=True).start()
@@ -104,7 +86,6 @@ class App:
 
 
 def load(app, clients, until, path):
-    """Sends requests from several clients. Returns (n, status, body) for each."""
     results = []
 
     def client(number):
@@ -116,6 +97,17 @@ def load(app, clients, until, path):
     for thread in threads:
         thread.start()
     return threads, results
+
+
+def test_cpython_guard():
+    result = subprocess.run(
+        [sys.executable, "-c", "import xitosql"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0, "importing xitosql in CPython should fail"
+    assert "ImportError" in result.stderr and "xito build" in result.stderr, result.stderr
 
 
 def test_workers(program):
@@ -130,11 +122,10 @@ def test_workers(program):
             assert len(connections) <= 5 * workers, f"{len(connections)} connections"
 
 
-def test_restart(program):
-    """While MySQL restarts, no read fails and no write is saved twice."""
-    sql("DROP TABLE IF EXISTS xito_test.writes", "CREATE TABLE xito_test.writes (n INT NOT NULL)")
+def test_restart(program, helper):
+    sql(helper, "DROP TABLE IF EXISTS xito_test.writes", "CREATE TABLE xito_test.writes (n INT NOT NULL)")
     for workers in (1, 3):
-        sql("TRUNCATE xito_test.writes")
+        sql(helper, "TRUNCATE xito_test.writes")
         done = threading.Event()
         with App(program, workers) as app:
             readers, reads = load(app, 20, lambda n: done.is_set(), "read")
@@ -147,21 +138,21 @@ def test_restart(program):
                 thread.join()
         failed = [r for r in reads if r[1] != 200]
         assert not failed, f"{len(failed)} of {len(reads)} reads failed: {failed[:3]}"
-        saved = [n for (n,) in sql("SELECT n FROM xito_test.writes")]
+        saved = sql(helper, "SELECT n FROM xito_test.writes")
         assert len(saved) == len(set(saved)), "a write was saved twice"
         assert {n for n, status, _ in writes if status == 200} <= set(saved), "a confirmed write is missing"
         errors = [r for r in writes if r[1] != 200]
-        # Only those already sent to MySQL when it stopped.
         assert len(errors) <= 5 * workers, f"{len(errors)} writes failed: {errors[:3]}"
         print(f"  {workers} workers: {len(reads)} reads, none failed; {len(writes)} writes, {len(errors)} failed")
 
 
 def main():
-    warnings.simplefilter("ignore", aiomysql.Warning)
-    sql("CREATE DATABASE IF NOT EXISTS xito_test")
     silent = socket.create_server(("127.0.0.1", 0))
-    os.environ.update(SILENT_PORT=str(silent.getsockname()[1]), CLOSED_PORT=str(free_port()),
-                      CUTTING_PORT=str(cutting_proxy()))
+    os.environ.update(
+        SILENT_PORT=str(silent.getsockname()[1]),
+        CLOSED_PORT=str(free_port()),
+        CUTTING_PORT=str(cutting_proxy()),
+    )
     failed = []
 
     def check(name, test):
@@ -176,14 +167,16 @@ def main():
         subprocess.run(command, check=True, timeout=120)
 
     with tempfile.TemporaryDirectory() as tmp:
-        for name in ("bind_test", "database_test", "app_fixture"):
+        for name in ("sql_fixture", "bind_test", "database_test", "app_fixture"):
             run(XITO, "build", TESTS / f"{name}.py", "-o", f"{tmp}/{name}")
+        helper = f"{tmp}/sql_fixture"
+        sql(helper, "CREATE DATABASE IF NOT EXISTS xito_test")
+        check("cpython guard", test_cpython_guard)
         for name in ("bind_test", "database_test"):
-            check(f"{name} on CPython", lambda: run(sys.executable, TESTS / f"{name}.py"))
-            check(f"{name} compiled", lambda: run(f"{tmp}/{name}"))
+            check(name, lambda name=name: run(f"{tmp}/{name}"))
         check("workers", lambda: test_workers(f"{tmp}/app_fixture"))
         if "DB_RESTART" in os.environ:
-            check("restart", lambda: test_restart(f"{tmp}/app_fixture"))
+            check("restart", lambda: test_restart(f"{tmp}/app_fixture", helper))
         else:
             print("SKIP restart: DB_RESTART is not set")
     sys.exit(bool(failed))

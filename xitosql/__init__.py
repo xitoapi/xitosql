@@ -1,2 +1,3 @@
-from .database import Database, Result, Row, Transaction
-from .errors import ConnectionLost, MySQLError, MySQLTimeout
+raise ImportError(
+    "xitosql is compiled-only and cannot be imported in CPython; build your app with 'xito build'"
+)
