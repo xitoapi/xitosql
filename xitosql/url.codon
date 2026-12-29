@@ -81,6 +81,8 @@ def _hex_value(code: int) -> int:
     return -1
 
 def percent_decode(text: str) -> str:
+    if "\x00" in text:
+        raise ValueError("NUL byte is not allowed in database URL")
     if "%" not in text:
         return text
     raw = text.encode()
@@ -95,7 +97,10 @@ def percent_decode(text: str) -> str:
             lo = _hex_value(int(raw[i + 2]))
             if hi < 0 or lo < 0:
                 raise ValueError("invalid percent-encoding in database URL")
-            out.append((hi << 4) | lo)
+            decoded_byte = (hi << 4) | lo
+            if decoded_byte == 0:
+                raise ValueError("NUL byte is not allowed in database URL")
+            out.append(decoded_byte)
             i += 3
         else:
             out.append(raw[i])
@@ -163,6 +168,8 @@ def _parse_host_port(hostport: str) -> tuple[str, Optional[int]]:
         host = hostport[1:close]
         if not host:
             raise ValueError("empty IPv6 host in database URL")
+        if "[" in host:
+            raise ValueError(f"invalid IPv6 host in database URL: '{hostport}'")
         tail = hostport[close + 1:]
         if not tail:
             port: Optional[int] = None
@@ -203,10 +210,14 @@ def _parse_query(query: str) -> dict[str, str]:
         val = percent_decode(part[eq + 1:])
         if not key:
             raise ValueError("empty query parameter name in database URL")
+        if key in options:
+            raise ValueError(f"duplicate query parameter '{key}' in database URL")
         options[key] = val
     return options
 
 def parse_url(url: str) -> DatabaseURL:
+    if "\x00" in url:
+        raise ValueError("NUL byte is not allowed in database URL")
     sep = url.find("://")
     if sep < 0:
         raise ValueError("invalid database URL: missing '://'")
@@ -286,6 +297,10 @@ def _parse_positive_float(raw: str, name: str) -> float:
         raise ValueError(f"{name} must be a positive finite number")
     return value
 
+def _reject_nul(value: str, name: str):
+    if "\x00" in value:
+        raise ValueError(f"NUL byte is not allowed in {name}")
+
 def resolve_url(url: str, host: Optional[str] = None, port: Optional[int] = None,
                 user: Optional[str] = None, password: Optional[str] = None,
                 database: Optional[str] = None, pool_size: Optional[int] = None,
@@ -316,8 +331,18 @@ def resolve_url(url: str, host: Optional[str] = None, port: Optional[int] = None
     final_connect_timeout = connect_timeout if connect_timeout is not None else opt_connect_timeout
     final_query_timeout = query_timeout if query_timeout is not None else opt_query_timeout
 
+    _reject_nul(final_host, "host")
+    _reject_nul(final_user, "user")
+    _reject_nul(final_password, "password")
+    _reject_nul(final_database, "database")
+    if final_port < 1 or final_port > 65535:
+        raise ValueError(f"port out of range (1-65535): {final_port}")
     if final_pool_size < 1:
         raise ValueError("pool_size must be at least 1")
+    if math.isnan(final_connect_timeout) or math.isinf(final_connect_timeout) or final_connect_timeout <= 0.0:
+        raise ValueError("connect_timeout must be a positive finite number")
+    if math.isnan(final_query_timeout) or math.isinf(final_query_timeout) or final_query_timeout <= 0.0:
+        raise ValueError("query_timeout must be a positive finite number")
 
     return DatabaseConfig(
         dialect=spec.name,

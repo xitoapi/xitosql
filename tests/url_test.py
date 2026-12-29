@@ -77,11 +77,19 @@ def test_percent_decoding():
 
     assert percent_decode("नेपाल%401") == "नेपाल@1"
 
+    plus_vs_space = parse_url("mysql://a+b:c+d%20e@127.0.0.1/my+db%20name?note=x+y%20z")
+    assert plus_vs_space.user == "a+b"
+    assert plus_vs_space.password == "c+d e"
+    assert plus_vs_space.database == "my+db name"
+    assert plus_vs_space.options["note"] == "x+y z"
+
     expect_value_error(lambda: percent_decode("abc%"), "percent-encoding")
     expect_value_error(lambda: percent_decode("abc%2"), "percent-encoding")
     expect_value_error(lambda: percent_decode("abc%ZZ"), "percent-encoding")
     expect_value_error(lambda: percent_decode("abc%2G"), "percent-encoding")
     expect_value_error(lambda: percent_decode("%FF%FE"), "UTF-8")
+    expect_value_error(lambda: percent_decode("a%00b"), "NUL byte")
+    expect_value_error(lambda: percent_decode("a\x00b"), "NUL byte")
 
 def test_ipv6_hosts():
     no_port = parse_url("mysql://[::1]/shop")
@@ -103,6 +111,8 @@ def test_ipv6_hosts():
 
     expect_value_error(lambda: parse_url("mysql://[::1/shop"), "unclosed IPv6")
     expect_value_error(lambda: parse_url("mysql://[]/shop"), "empty IPv6")
+    expect_value_error(lambda: parse_url("mysql://[[::1]/shop"), "invalid IPv6")
+    expect_value_error(lambda: parse_url("mysql://[::1[::2]/shop"), "invalid IPv6")
     expect_value_error(lambda: parse_url("mysql://::1:3306/shop"), "enclose IPv6")
     expect_value_error(lambda: parse_url("mysql://[::1]extra/shop"), "invalid IPv6")
     expect_value_error(lambda: parse_url("mysql://127.0.0.1]/shop"), "invalid brackets")
@@ -192,6 +202,29 @@ def test_database_construction_and_overrides():
     assert url_kw.host == "127.0.0.1"
     assert url_kw._free == 3
 
+    reset_defaults = Database(
+        "mysql://custom:secret@127.0.0.1:3307/shop?pool_size=20&connect_timeout=12.0&query_timeout=60.0",
+        port=3306, user="root", database="", pool_size=10, connect_timeout=5.0, query_timeout=30.0,
+    )
+    assert reset_defaults.port == 3306
+    assert reset_defaults.user == "root"
+    assert reset_defaults.password == "secret"
+    assert reset_defaults.database == ""
+    assert reset_defaults._free == 10
+    assert reset_defaults.connect_timeout == 5.0
+    assert reset_defaults.query_timeout == 30.0
+
+    reset_defaults_from_url = Database.from_url(
+        "mysql://custom:secret@127.0.0.1:3307/shop?pool_size=20&connect_timeout=12.0&query_timeout=60.0",
+        port=3306, user="root", database="", pool_size=10, connect_timeout=5.0, query_timeout=30.0,
+    )
+    assert reset_defaults_from_url.port == 3306
+    assert reset_defaults_from_url.user == "root"
+    assert reset_defaults_from_url.database == ""
+    assert reset_defaults_from_url._free == 10
+    assert reset_defaults_from_url.connect_timeout == 5.0
+    assert reset_defaults_from_url.query_timeout == 30.0
+
 def test_errors():
     expect_value_error(lambda: Database("postgresql://user:pass@localhost:5432/db"), "unsupported database dialect 'postgresql'")
     expect_value_error(lambda: Database.from_url("sqlite://localhost/test.db"), "unsupported database dialect 'sqlite'")
@@ -230,10 +263,33 @@ def test_errors():
     expect_value_error(lambda: Database("mysql://localhost/db?flagonly"), "invalid query parameter")
     expect_value_error(lambda: Database("mysql://localhost/db?=val"), "invalid query parameter")
     expect_value_error(lambda: Database("mysql://localhost/db?pool_size=2&"), "empty query parameter")
+    expect_value_error(lambda: Database("mysql://localhost/db?pool_size=invalid&pool_size=5"), "duplicate query parameter 'pool_size'")
+    expect_value_error(lambda: Database("mysql://localhost/db?pool_size=2&pool_size=4"), "duplicate query parameter 'pool_size'")
+    expect_value_error(lambda: Database("mysql://localhost/db?pool_size=2&pool%5Fsize=4"), "duplicate query parameter 'pool_size'")
+
+    expect_value_error(lambda: Database("mysql://user\x00:pw@localhost/db"), "NUL byte")
+    expect_value_error(lambda: Database("mysql://user:p%00w@localhost/db"), "NUL byte")
+    expect_value_error(lambda: Database("mysql://localhost/d%00b"), "NUL byte")
+    expect_value_error(lambda: Database("mysql://localhost/db?pool_size=1%00"), "NUL byte")
+    expect_value_error(lambda: Database("mysql://localhost/db", host="127.0.0.1\x00"), "NUL byte")
+    expect_value_error(lambda: Database("mysql://localhost/db", user="root\x00"), "NUL byte")
+    expect_value_error(lambda: Database("mysql://localhost/db", password="sec\x00ret"), "NUL byte")
+    expect_value_error(lambda: Database("mysql://localhost/db", database="shop\x00"), "NUL byte")
 
     expect_value_error(lambda: Database("127.0.0.1", host="127.0.0.2"), "positional host")
     expect_value_error(lambda: Database("mysql://127.0.0.1/db", url="mysql://127.0.0.2/db"), "positional target")
     expect_value_error(lambda: Database("mysql://127.0.0.1/db", pool_size=0), "pool_size must be at least 1")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", port=0), "port out of range")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", port=-1), "port out of range")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", port=65536), "port out of range")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", connect_timeout=0.0), "positive finite")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", connect_timeout=-1.0), "positive finite")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", connect_timeout=float("nan")), "positive finite")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", connect_timeout=float("inf")), "positive finite")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", query_timeout=0.0), "positive finite")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", query_timeout=-2.0), "positive finite")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", query_timeout=float("nan")), "positive finite")
+    expect_value_error(lambda: Database("mysql://127.0.0.1/db", query_timeout=float("inf")), "positive finite")
 
 test_parse_valid_urls()
 test_percent_decoding()
