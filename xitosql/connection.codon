@@ -1,4 +1,3 @@
-# A connection in the compiled app, through MySQL's own client library.
 import asyncio
 import os
 import internal.static as static

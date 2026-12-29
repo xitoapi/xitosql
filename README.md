@@ -1,6 +1,6 @@
 # xitosql
 
-A MySQL driver for [Xito](https://github.com/fastapi-startkit/xito) that never blocks the event loop. The same app code runs on CPython while you develop, through aiomysql, and in the compiled app, through MySQL's own client library.
+A compiled-only, non-blocking MySQL driver for [Xito](https://github.com/fastapi-startkit/xito), built on Codon and MySQL's `libmysqlclient` non-blocking C API. Queries and result reads run asynchronously on Xito's event loop instead of blocking worker threads (see [Limits](#limits) for hostname lookup while connecting).
 
 ```python
 from xitosql import Database
@@ -26,20 +26,36 @@ async def move_stock(source: int, target: int):
 
 ## Install
 
-`pip install xitosql`, or `pip install "xitosql[dev]"` to also run the app on CPython. `xito build` finds the package by itself.
+```bash
+pip install xitosql
+```
 
-The compiled app needs `libmysqlclient` 8.0 or later when it starts:
+`xito build` finds the package automatically via the `xito.packages` entry point.
+
+The compiled binary loads `libmysqlclient` 8.0 or later at startup:
 
 - macOS: `brew install mysql-client`
 - Ubuntu: `apt install libmysqlclient21`, or `libmysqlclient-dev`
 
-MariaDB's client library does not work: it lacks MySQL's non-blocking functions. If the library is somewhere else, set `XITOSQL_LIBRARY` to its path.
+MariaDB's client library does not work: it lacks MySQL's non-blocking functions (`mysql_real_connect_nonblocking`, `mysql_real_query_nonblocking`, `mysql_store_result_nonblocking`, `mysql_next_result_nonblocking`). If `libmysqlclient` is installed in a non-standard location, set `XITOSQL_LIBRARY` to its path.
+
+## Development workflow
+
+`xitosql` is compiled-only. CPython dev mode (such as `python app.py`) is not supported, and importing `xitosql` in CPython raises an `ImportError`.
+
+Use Xito's compiled workflow during development as well as release:
+
+```bash
+xito check app.py   # fast non-release compile check
+xito build app.py   # build the native binary into build/app
+build/app           # run the compiled app
+```
 
 ## Values
 
 `?` takes `None`, `bool`, `int`, `float`, `str`, `bytes`, or a list for `IN (?)`. An empty list is an error.
 
-libmysqlclient has no non-blocking prepared statements, so the driver writes the values into the SQL itself, quoted and escaped for the session's SQL mode. aiomysql works the same way. Never build SQL from user input yourself, and note that `?` cannot stand for a table or column name.
+`libmysqlclient` has no non-blocking prepared statements, so the driver writes the values into the SQL itself, quoted and escaped for the session's SQL mode. Never build SQL from user input yourself, and note that `?` cannot stand for a table or column name.
 
 A row has `get_str`, `get_int`, `get_float`, `get_bool`, `get_bytes` and `is_null`. `get_str` returns any column as MySQL writes it, for example `2026-01-31 09:00:00` for a date.
 
@@ -64,13 +80,13 @@ Errors are `MySQLError`, with MySQL's number in `code`, and its subclasses `Conn
 
 - After a query timeout the connection is closed, but MySQL may still finish the statement.
 - Looking up a host name blocks the event loop while connecting. An IP address does not.
-- Connections use TLS if the server offers it in the compiled app, but the certificate is not checked. The CPython side does not use TLS.
+- Connections use TLS if the server offers it, but the certificate is not checked.
 - `SET SESSION` stays on that connection when it returns to the pool.
 - A `SELECT` that has side effects, such as calling a function that writes, may run more than once if the connection is lost.
 
 ## Test
 
-With Xito and `xitosql[dev]` installed, against a MySQL you can restart:
+With Xito and `xitosql` installed, against a MySQL you can restart:
 
 ```bash
 docker run -d --name xitosql-test -e MYSQL_ROOT_PASSWORD=secret -p 3307:3306 mysql:8.4

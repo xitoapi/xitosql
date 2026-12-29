@@ -1,5 +1,4 @@
-# Runs on CPython and compiled by Codon. Needs no database.
-from runner import bind, is_read
+from xitosql.sql import bind, is_read
 
 def rejected(sql: str, *args) -> bool:
     try:

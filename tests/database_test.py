@@ -1,10 +1,7 @@
-# Runs on CPython and compiled by Codon, against the MySQL in DB_HOST and DB_PORT.
-# SILENT_PORT accepts connections and never answers; CLOSED_PORT refuses them;
-# CUTTING_PORT leads to MySQL but cuts every other connection during a result.
 import asyncio
 import os
 import time
-from runner import run
+from xito.loop import IOLoop
 from xitosql import ConnectionLost, Database, MySQLError, MySQLTimeout
 
 HOST = os.getenv("DB_HOST", default="127.0.0.1")
@@ -339,4 +336,4 @@ async def main():
     db.close()
     print("database_test ok")
 
-run(main())
+IOLoop().run(main())

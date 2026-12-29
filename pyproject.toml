@@ -18,10 +18,6 @@ classifiers = [
     "Topic :: Database :: Front-Ends",
 ]
 
-[project.optional-dependencies]
-# To run the app on CPython. MySQL's default login needs cryptography.
-dev = ["aiomysql>=0.3.2", "cryptography"]
-
 [project.urls]
 Repository = "https://github.com/xitoapi/xitosql"
 Issues = "https://github.com/xitoapi/xitosql/issues"
