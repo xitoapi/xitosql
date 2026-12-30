@@ -21,6 +21,63 @@ XitoSQL is a compiled-only, non-blocking MySQL driver for [Xito](https://github.
 
 Documentation for XitoSQL and Xito can be found on the [FastAPI Startkit website](https://fastapi-startkit.github.io/docs/xito).
 
+## Models
+
+A model describes a table. Give the models a database once, then query them:
+
+```python
+import os
+from xito.loop import IOLoop
+from xitosql import BelongsTo, Database, Field, HasMany, Model
+
+class Post(Model):
+    id: int = Field(primary_key=True)
+    user_id: int
+    title: str | None
+
+class User(Model):
+    id: int = Field(default=None, primary_key=True)
+    name: str | None
+
+    posts: list[Post] | None = HasMany(model=Post, foreign_key="user_id", local_key="id")
+
+class PostWithUser(Model):
+    __table__ = "posts"
+    id: int
+    user_id: int
+    title: str | None
+
+    user: User | None = BelongsTo(model=User, local_key="user_id", foreign_key="id")
+
+async def main():
+    Model.use(Database(host="127.0.0.1", password=os.getenv("DB_PASSWORD", default=""), database="app"))
+
+    user = await User.query().create()                      # or create(name="Asha")
+    await Post.query().create(user_id=user.id, title="Hello")
+
+    users = await User.query().where("name", None).get()    # a list
+    found = await User.query().where("id", user.id).first() # one user, or None
+
+    users = await User.query().with_(User.posts).get()      # users with their posts
+    await user.with_(User.posts).get()                      # loads the posts of this user
+    post = await PostWithUser.query().with_(PostWithUser.user).first()
+
+IOLoop().run(main())
+```
+
+- **Tables:** `ReviewLog` uses the table `review_logs`. Set `__table__` for another name. XitoSQL does not create tables.
+- **Fields:** `int`, `float`, `bool`, `str` and `bytes`, with `| None` for columns that can be NULL. The primary key is the field with `primary_key=True`, or else `id`.
+- **`create()`** inserts the values and defaults you give, leaves the other columns to MySQL, and returns the row read back from the table.
+- **`where()`** compares with `=`, and several calls are joined with `AND`. Values are always sent as parameters.
+- **`HasMany`:** `foreign_key` is the column on the related model and `local_key` the column on this one. It loads a list.
+- **`BelongsTo`:** `local_key` is the column on this model and `foreign_key` the column on the related one. It loads one instance, or `None`.
+- A relation is `None` until you load it with `with_()`. Wrong field, key and relation names are compile errors.
+
+Known limits:
+
+- Two models cannot refer to each other, because Codon needs a class to be defined before it is used. For the other direction, declare a second class for the same table, like `PostWithUser` above.
+- `where()` returns a query of a new type, so `query = query.where(...)` on an existing variable, for example inside an `if`, does not compile.
+
 ## Contributing
 
 Contributions are welcome. Please open an [issue](https://github.com/xitoapi/xitosql/issues) to discuss a change before sending a pull request.

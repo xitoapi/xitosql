@@ -1,0 +1,366 @@
+"""Models on top of `Database`. Fields and relations are read from the class when
+the app is compiled, so a wrong name is a compile error."""
+import internal.static as static
+from typing import Optional
+
+from .database import Database, Row
+
+_database: Optional[Database] = None
+
+class _Field:
+    default: Optional[T]
+    T: type
+    PRIMARY: Literal[bool]
+
+    def __init__(self, default: Optional[T]):
+        self.default = default
+
+def Field(default: Optional[T] = None, primary_key: Literal[bool] = False, T: type = NoneType):
+    """Describes a column. Without a default, MySQL chooses the value."""
+    return _Field[T, primary_key](default)
+
+class _BelongsTo:
+    M: type
+    LOCAL: Literal[str]
+    FOREIGN: Literal[str]
+
+    def __init__(self):
+        pass
+
+class _HasMany:
+    M: type
+    LOCAL: Literal[str]
+    FOREIGN: Literal[str]
+
+    def __init__(self):
+        pass
+
+def BelongsTo(model: type, local_key: Literal[str], foreign_key: Literal[str]):
+    """One `model` whose `foreign_key` equals this model's `local_key`, or None."""
+    return _BelongsTo[model, local_key, foreign_key]()
+
+def HasMany(model: type, foreign_key: Literal[str], local_key: Literal[str]):
+    """Every `model` whose `foreign_key` equals this model's `local_key`."""
+    return _HasMany[model, local_key, foreign_key]()
+
+class _Attribute:
+    """What `User.posts` is on the class. Codon does not tell which class it was."""
+    NAME: Literal[str]
+
+    def __init__(self):
+        pass
+
+class Model:
+    # Codon looks up an unknown name here, and always with Model as the class.
+    def __getattr__(self, name: Literal[str]):
+        compile_error("the model has no field '" + name + "'")
+
+    @overload
+    def __getattr__(name: Literal[str]):
+        return _Attribute[name]()
+
+    @staticmethod
+    def use(database: Database):
+        """Sets the database of all models."""
+        global _database
+        _database = database
+
+    @staticmethod
+    def query(Self: type = Model):
+        _check_relations(Self)
+        return Query[Self, type(())]([], (), [])
+
+    def with_(self, *relations):
+        """Loads relations onto this instance with `await user.with_(User.posts).get()`."""
+        _check_relations(type(self))
+        return _Loader[type(self)](self, _relation_names(type(self), *relations))
+
+def _db() -> Database:
+    if _database is None:
+        raise RuntimeError("models have no database; call Model.use(db) first")
+    return _database
+
+def _table(T: type) -> str:
+    if hasattr(T, "__table__"):
+        return T.__table__
+    name = T.__name__
+    out = ""
+    for i in range(len(name)):
+        starts_word = i > 0 and name[i].isupper() and (
+            not name[i - 1].isupper() or (i + 1 < len(name) and name[i + 1].islower()))
+        out += ("_" if starts_word else "") + name[i].lower()
+    if out.endswith("y") and out[-2:-1] not in ("a", "e", "i", "o", "u"):
+        return out[:-1] + "ies"
+    return out + ("es" if out.endswith(("s", "x", "z", "ch", "sh")) else "s")
+
+def _default(T: type, i: Literal[int]):
+    # The first parameter of __init__ is self.
+    if static.function.has_default(T.__init__, i + 1):
+        return static.function.get_default(T.__init__, i + 1)
+    else:
+        return Field()
+
+class _Found:
+    """A declared field and the type of its values, without `| None`."""
+    NAME: Literal[str]
+    V: type
+
+    def __init__(self):
+        pass
+
+def _found(name: Literal[str], value):
+    if isinstance(value, Optional):
+        return _Found[name, type(value.__val__())]()
+    else:
+        return _Found[name, type(value)]()
+
+def _is_relation(T: type, i: Literal[int]) -> Literal[bool]:
+    return isinstance(_default(T, i), _BelongsTo) or isinstance(_default(T, i), _HasMany)
+
+# These return None for a name that is not declared. Only the type of the result
+# is known when compiling, so callers check it with isinstance.
+def _find_field(T: type, name: Literal[str]):
+    for i, key, value in static.vars(T.__new__(), with_index=True):
+        if key == name:
+            if not _is_relation(T, i):
+                return _found(key, value)
+
+def _find_relation(T: type, name: Literal[str]):
+    for i, key, _ in static.vars(T.__new__(), with_index=True):
+        if key == name:
+            if _is_relation(T, i):
+                return _default(T, i)
+
+def _find_primary_key(T: type):
+    for i, key, value in static.vars(T.__new__(), with_index=True):
+        if isinstance(_default(T, i), _Field):
+            if _default(T, i).PRIMARY:
+                return _found(key, value)
+
+def _field(T: type, name: Literal[str]):
+    if isinstance(_find_field(T, name), NoneType):
+        compile_error("'" + T.__name__ + "' has no field '" + name + "'")
+    else:
+        return _find_field(T, name)
+
+def _primary_key(T: type):
+    if isinstance(_find_primary_key(T), NoneType):
+        return _field(T, "id")
+    else:
+        return _find_primary_key(T)
+
+def _check_relations(T: type):
+    for i, name, value in static.vars(T.__new__(), with_index=True):
+        if _is_relation(T, i):
+            relation = _default(T, i)
+            local = _field(T, relation.LOCAL)
+            foreign = _field(relation.M, relation.FOREIGN)
+            if not isinstance(local, _Found[relation.LOCAL, foreign.V]):
+                compile_error("the keys of '" + T.__name__ + "." + name + "' must have the same type")
+            if isinstance(relation, _BelongsTo):
+                if not isinstance(value, Optional[relation.M]):
+                    compile_error("'" + T.__name__ + "." + name + "' must be '" + relation.M.__name__
+                                  + " | None': BelongsTo loads one instance")
+            elif not isinstance(value, Optional[list[relation.M]]):
+                compile_error("'" + T.__name__ + "." + name + "' must be 'list[" + relation.M.__name__
+                              + "] | None': HasMany loads a list")
+
+def _relation_names(T: type, *relations) -> list[str]:
+    names: list[str] = []
+    for relation in relations:
+        if isinstance(_find_relation(T, relation.NAME), NoneType):
+            compile_error("'" + T.__name__ + "' has no relation '" + relation.NAME + "'")
+        names.append(relation.NAME)
+    return names
+
+def _select(T: type) -> str:
+    columns: list[str] = []
+    for i, name, _ in static.vars(T.__new__(), with_index=True):
+        if not _is_relation(T, i):
+            columns.append(f"`{name}`")
+    return f"SELECT {', '.join(columns)} FROM `{_table(T)}`"
+
+def _read(row: Row, name: str, T: type) -> T:
+    if isinstance(T, Optional):
+        return None if row.is_null(name) else _read(row, name, type(T().__val__()))
+    elif isinstance(T, bool):
+        return row.get_bool(name)
+    elif isinstance(T, int):
+        return row.get_int(name)
+    elif isinstance(T, float):
+        return row.get_float(name)
+    elif isinstance(T, str):
+        return row.get_str(name)
+    elif isinstance(T, bytes):
+        return row.get_bytes(name)
+    else:
+        compile_error("a model field must be int, float, bool, str or bytes, optionally with '| None'")
+
+async def _fetch(T: type, sql: str, *args):
+    models: list[T] = []
+    for row in await _db().fetch(sql, *args):
+        model = T.__new__()
+        for i, name, value in static.vars(model, with_index=True):
+            if _is_relation(T, i):
+                setattr(model, name, None)
+            else:
+                setattr(model, name, _read(row, name, type(value)))
+        models.append(model)
+    return models
+
+async def _load_relation(models, name: Literal[str], relation):
+    K = _field(relation.M, relation.FOREIGN).V
+    keys: set[K] = set()
+    for model in models:
+        key: Optional[K] = getattr(model, relation.LOCAL)
+        if key is not None:
+            keys.add(key)
+    groups: dict[K, list[relation.M]] = {}
+    if keys:
+        sql = f"{_select(relation.M)} WHERE `{relation.FOREIGN}` IN (?)"
+        for related in await _fetch(relation.M, sql, list(keys)):
+            key: Optional[K] = getattr(related, relation.FOREIGN)
+            if key is not None:
+                groups.setdefault(key, []).append(related)
+    for model in models:
+        key: Optional[K] = getattr(model, relation.LOCAL)
+        found: list[relation.M] = groups.get(key, []) if key is not None else []
+        if isinstance(relation, _HasMany):
+            setattr(model, name, list(found))
+        else:
+            setattr(model, name, found[0] if found else None)
+
+async def _load(T: type, models: list[T], names: list[str]):
+    for i, name, _ in static.vars(T.__new__(), with_index=True):
+        if _is_relation(T, i):
+            if name in names:
+                await _load_relation(models, name, _default(T, i))
+
+def _attribute(T: type, i: Literal[int]):
+    for j, name, _ in static.vars(T.__new__(), with_index=True):
+        if j == i:
+            return _Attribute[name]()
+
+def _insert_values(T: type, given, columns: list[str], i: Literal[int] = 0):
+    """Returns the values to insert for the fields from `i` on, and adds their columns."""
+    if isinstance(_attribute(T, i), NoneType):
+        return ()
+    else:
+        name: Literal[str] = _attribute(T, i).NAME
+        if name in given:
+            columns.append(name)
+            return (given[name], *_insert_values(T, given, columns, i + 1))
+        elif _is_relation(T, i):
+            return _insert_values(T, given, columns, i + 1)
+        else:
+            value = _default_value(_default(T, i))
+            if isinstance(value, Optional) or isinstance(value, NoneType):
+                return _insert_values(T, given, columns, i + 1)
+            else:
+                columns.append(name)
+                return (value, *_insert_values(T, given, columns, i + 1))
+
+def _default_value(default):
+    if not isinstance(default, _Field):
+        return default
+    elif isinstance(default, _Field[NoneType, default.PRIMARY]):
+        return None
+    else:
+        return default.default.__val__()
+
+def _given_fields(T: type, given, i: Literal[int] = 0):
+    if isinstance(_attribute(T, i), NoneType):
+        return ()
+    else:
+        name: Literal[str] = _attribute(T, i).NAME
+        if _is_relation(T, i):
+            return _given_fields(T, given, i + 1)
+        elif name in given:
+            return (name, *_given_fields(T, given, i + 1))
+        else:
+            return _given_fields(T, given, i + 1)
+
+class Query:
+    """Reads and creates rows of `M`. Each method returns a new query, so one can be
+    the start of several. `A` holds the types of the values, so it changes too."""
+    M: type
+    A: type
+    _conditions: list[str]
+    _args: A
+    _relations: list[str]
+
+    def __init__(self, conditions: list[str], args: A, relations: list[str]):
+        self._conditions = conditions
+        self._args = args
+        self._relations = relations
+
+    def where(self, column: Literal[str], value):
+        """Keeps rows whose `column` equals `value`; None matches NULL."""
+        _field(M, column)
+        # `=` never matches NULL, and an Optional may hold None at run time.
+        nullable = isinstance(value, Optional) or isinstance(value, NoneType)
+        condition = f"`{column}` {'<=>' if nullable else '='} ?"
+        args = (*self._args, value)
+        return Query[M, type(args)](self._conditions + [condition], args, self._relations)
+
+    def with_(self, *relations):
+        """Loads relations too, for example `with_(User.posts)`, with one query each."""
+        return Query[M, A](self._conditions, self._args, self._relations + _relation_names(M, *relations))
+
+    async def get(self):
+        """Returns the matching rows as a list of instances."""
+        return await self._get("")
+
+    async def first(self):
+        """Returns one matching row, or None."""
+        models = await self._get(" LIMIT 1")
+        found: Optional[M] = models[0] if models else None
+        return found
+
+    async def create(self, **values):
+        """Inserts a row and returns it as MySQL stored it."""
+        # Codon does not tell the names of keyword arguments, only whether one is there.
+        if static.len(_given_fields(M, values)) != static.len(values.values()):
+            compile_error("create() got a value for a name that is not a field of '" + M.__name__ + "'")
+        key = _primary_key(M)
+        if not isinstance(key, _Found[key.NAME, int]):
+            if key.NAME in values:
+                pass
+            else:
+                compile_error("create() needs a value for '" + key.NAME + "', the primary key of '"
+                              + M.__name__ + "'")
+        columns: list[str] = []
+        args = _insert_values(M, values, columns)
+        names = ", ".join([f"`{column}`" for column in columns])
+        marks = ", ".join(["?" for _ in columns])
+        result = await _db().execute(f"INSERT INTO `{_table(M)}` ({names}) VALUES ({marks})", *args)
+        sql = f"{_select(M)} WHERE `{key.NAME}` = ?"
+        if key.NAME in values:
+            given: Optional[key.V] = values[key.NAME]
+            # MySQL generates the key when it is NULL or 0.
+            if given is not None and (given or not result.last_insert_id):
+                return (await _fetch(M, sql, given))[0]
+        return (await _fetch(M, sql, result.last_insert_id))[0]
+
+    def _select(self) -> str:
+        where = f" WHERE {' AND '.join(self._conditions)}" if self._conditions else ""
+        return _select(M) + where
+
+    async def _get(self, limit: str):
+        models = await _fetch(M, self._select() + limit, *self._args)
+        await _load(M, models, self._relations)
+        return models
+
+class _Loader:
+    M: type
+    _model: M
+    _relations: list[str]
+
+    def __init__(self, model: M, relations: list[str]):
+        self._model = model
+        self._relations = relations
+
+    async def get(self):
+        """Loads the relations and returns the same instance."""
+        await _load(M, [self._model], self._relations)
+        return self._model

@@ -1,3 +1,4 @@
 from .database import Database, Result, Row, Transaction
 from .errors import ConnectionLost, MySQLError, MySQLTimeout
+from .orm import BelongsTo, Field, HasMany, Model
 from .url import DatabaseConfig, DatabaseURL, parse_url
