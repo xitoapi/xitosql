@@ -110,6 +110,62 @@ def test_cpython_guard():
     assert "ImportError" in result.stderr and "xito build" in result.stderr, result.stderr
 
 
+MODELS = """
+from xito.loop import IOLoop
+from xitosql import BelongsTo, Field, HasMany, Model
+
+class Post(Model):
+    id: int
+    user_id: int
+
+class Tag(Model):
+    code: str = Field(primary_key=True)
+
+class User(Model):
+    id: int = Field(default=None, primary_key=True)
+    name: str | None
+    {field}
+
+async def main():
+    {code}
+
+IOLoop().run(main())
+"""
+MODEL_MISTAKES = [
+    ("posts: list[Post] | None = HasMany(model=Post, foreign_key='owner_id', local_key='id')",
+     "await User.query().get()", "'Post' has no field 'owner_id'"),
+    ("posts: list[Post] | None = HasMany(model=Post, foreign_key='user_id', local_key='uuid')",
+     "await User.query().get()", "'User' has no field 'uuid'"),
+    ("post: Post | None = BelongsTo(model=Post, local_key='post_id', foreign_key='id')",
+     "await User.query().get()", "'User' has no field 'post_id'"),
+    ("posts: list[Post] | None = BelongsTo(model=Post, local_key='id', foreign_key='user_id')",
+     "await User.query().get()", "BelongsTo loads one instance"),
+    ("post: Post | None = HasMany(model=Post, foreign_key='user_id', local_key='id')",
+     "await User.query().get()", "HasMany loads a list"),
+    ("posts: list[Post] | None = HasMany(model=Post, foreign_key='user_id', local_key='name')",
+     "await User.query().get()", "must have the same type"),
+    ("", "await User.query().where('nam', 'x').get()", "'User' has no field 'nam'"),
+    ("", "await User.query().where('id', [1, 2]).get()", "where() takes one value"),
+    ("", "await User.query().where('name', 0).get()", "'name' of 'User' is text, so where() needs a str"),
+    ("", "await User.query().create(nam='x')", "a name that is not a field of 'User'"),
+    ("", "await User.query().with_(User.name).get()", "'User' has no relation 'name'"),
+    ("", "print((await User.query().create()).nam)", "the model has no field 'nam'"),
+    ("", "await Tag.query().create()", "create() needs a value for 'code', the primary key of 'Tag'"),
+]
+
+
+def test_model_mistakes(tmp):
+    for field, code, message in [("", "await User.query().get()", None), *MODEL_MISTAKES]:
+        app = pathlib.Path(tmp, "mistake.py")
+        app.write_text(MODELS.format(field=field, code=code))
+        result = subprocess.run([XITO, "check", app], capture_output=True, text=True, timeout=120)
+        if message is None:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode != 0, f"should not compile: {field} {code}"
+            assert message in result.stderr, f"expected {message!r} in: {result.stderr}"
+
+
 def test_workers(program):
     for workers in (1, 3):
         with App(program, workers) as app:
@@ -167,13 +223,14 @@ def main():
         subprocess.run(command, check=True, timeout=120)
 
     with tempfile.TemporaryDirectory() as tmp:
-        for name in ("sql_fixture", "bind_test", "url_test", "database_test", "app_fixture"):
+        for name in ("sql_fixture", "bind_test", "url_test", "database_test", "orm_test", "app_fixture"):
             run(XITO, "build", TESTS / f"{name}.py", "-o", f"{tmp}/{name}")
         helper = f"{tmp}/sql_fixture"
         sql(helper, "CREATE DATABASE IF NOT EXISTS xito_test")
         check("cpython guard", test_cpython_guard)
-        for name in ("bind_test", "url_test", "database_test"):
+        for name in ("bind_test", "url_test", "database_test", "orm_test"):
             check(name, lambda name=name: run(f"{tmp}/{name}"))
+        check("model mistakes", lambda: test_model_mistakes(tmp))
         check("workers", lambda: test_workers(f"{tmp}/app_fixture"))
         if "DB_RESTART" in os.environ:
             check("restart", lambda: test_restart(f"{tmp}/app_fixture", helper))
