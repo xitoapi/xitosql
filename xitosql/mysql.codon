@@ -46,6 +46,7 @@ from C import LIB.mysql_fetch_lengths(cobj) -> Ptr[u64]
 from C import LIB.mysql_free_result(cobj) -> None
 from C import LIB.mysql_affected_rows(cobj) -> u64
 from C import LIB.mysql_insert_id(cobj) -> u64
+from C import LIB.mysql_info(cobj) -> cobj
 from C import LIB.mysql_real_escape_string_quote(cobj, cobj, cobj, u64, byte) -> u64
 from C import LIB.mysql_errno(cobj) -> u32
 from C import LIB.mysql_error(cobj) -> cobj
@@ -175,6 +176,20 @@ def bind(sql: str, backslashes: bool, params: List[Param]) -> str:
     parts.append(sql[copied:])
     return "".join(parts)
 
+def _matched_rows(info: cobj, affected: int) -> int:
+    """The first number of "Rows matched: 3  Changed: 1  Warnings: 0", whose words are
+    in the server's language. A DELETE has no such text."""
+    if not info:
+        return affected
+    text = str.from_ptr(info)
+    start = 0
+    while start < len(text) and not text[start].isdigit():
+        start += 1
+    end = start
+    while end < len(text) and text[end].isdigit():
+        end += 1
+    return int(text[start:end]) if end > start else affected
+
 class MySQLConnection(Connection):
     _mysql: cobj
     _closed: bool
@@ -280,6 +295,7 @@ class MySQLConnection(Connection):
                     if slot[0]:
                         _read(slot[0], reply)
                     reply.affected_rows = int(mysql_affected_rows(self._mysql))
+                    reply.matched_rows = _matched_rows(mysql_info(self._mysql), reply.affected_rows)
                     reply.last_insert_id = int(mysql_insert_id(self._mysql))
                     first = False
                 if slot[0]:

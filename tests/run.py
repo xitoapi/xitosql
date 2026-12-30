@@ -124,6 +124,8 @@ class Tag(Model):
 class User(Model):
     id: int = Field(default=None, primary_key=True)
     name: str | None
+    email: str = ""
+    active: bool = True
     {field}
 
 async def main():
@@ -155,6 +157,24 @@ MODEL_MISTAKES = [
     ("", "await User.query().create(nam='x')", "a name that is not a field of 'User'"),
     ("", "await User.query().with_(User.name).get()", "'User' has no relation 'name'"),
     ("", "print((await User.query().create()).nam)", "the model has no field 'nam'"),
+    ("", "await (await User.query().first()).update(nam='x')", "update() got a value for a name that is not a field of 'User'"),
+    ("", "await User.query().where('id', 1).update(name='x', nam='x')", "a name that is not a field of 'User'"),
+    ("posts: list[Post] | None = HasMany(model=Post, foreign_key='user_id', local_key='id')",
+     "await User.query().where('id', 1).update(posts=None)", "a name that is not a field of 'User'"),
+    ("", "await (await User.query().first()).update()", "update() needs a value for at least one field"),
+    ("", "await User.query().update_all()", "update() needs a value for at least one field"),
+    ("", "await (await User.query().first()).update(id=2)", "update() cannot change 'id', the primary key of 'User'"),
+    ("", "await User.query().where('id', 1).update(id=2)", "update() cannot change 'id', the primary key of 'User'"),
+    ("", "await User.query().where('id', 1).update(email=None)", "'email' of 'User' cannot be None"),
+    ("", "await User.query().where('id', 1).update(email=(await User.query().first()).name)",
+     "'email' of 'User' cannot be None"),
+    ("", "await User.query().where('id', 1).update(name=1)", "'name' of 'User' must be str"),
+    ("", "await User.query().where('id', 1).update(active=1)", "'active' of 'User' must be bool"),
+    ("", "await User.query().where('id', 1).update(name=['x'])", "'name' of 'User' must be str"),
+    ("", "await User.query().update(name='x')", "update() needs where(); use update_all() to change every row"),
+    ("", "await User.query().delete()", "delete() needs where(); use delete_all() to delete every row"),
+    ("", "await User.query().where('id', 1).update_all(name='x')", "update_all() cannot follow where(); use update()"),
+    ("", "await User.query().where('id', 1).delete_all()", "delete_all() cannot follow where(); use delete()"),
     ("", "await Tag.query().create()", "create() needs a value for 'code', the primary key of 'Tag'"),
 ]
 

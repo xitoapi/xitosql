@@ -78,6 +78,25 @@ class Model:
         _check_relations(type(self))
         return _Loader[type(self)](self, _relation_names(type(self), *relations))
 
+    async def update(self, **values):
+        """Changes the given fields, in the database and on this instance. Returns 1,
+        or 0 without changing the instance if its row is gone."""
+        T = type(self)
+        key = _primary_key(T)
+        columns: list[str] = []
+        args = _update_values(T, values, columns)
+        matched = await _update(T, columns, _key_condition(T), *args, getattr(self, key.NAME))
+        if matched:
+            for name, _ in static.vars(self):
+                if name in values:
+                    setattr(self, name, _as_field(values[name], _field(T, name).V))
+        return matched
+
+    async def delete(self):
+        """Deletes the row. Returns 1, or 0 if it was gone. The instance keeps its values."""
+        T = type(self)
+        return await _delete(T, _key_condition(T), getattr(self, _primary_key(T).NAME))
+
 def _db() -> Database:
     if _database is None:
         raise RuntimeError("models have no database; call Model.use(db) first")
@@ -298,6 +317,65 @@ def _given_fields(T: type, given, i: Literal[int] = 0):
         else:
             return _given_fields(T, given, i + 1)
 
+def _check_update_value(T: type, name: Literal[str], value):
+    if name == _primary_key(T).NAME:
+        compile_error("update() cannot change '" + name + "', the primary key of '" + T.__name__ + "'")
+    if isinstance(value, NoneType) or isinstance(value, Optional):
+        for key, declared in static.vars(T.__new__()):
+            if key == name:
+                if not isinstance(declared, Optional):
+                    compile_error("'" + name + "' of '" + T.__name__ + "' cannot be None")
+    if not isinstance(value, NoneType):
+        field = _field(T, name)
+        given = _found(name, value)
+        if not isinstance(given, _Found[name, field.V]):
+            if not (isinstance(given.V, int) and isinstance(field.V, float)):
+                compile_error("'" + name + "' of '" + T.__name__ + "' must be " + field.V.__name__)
+
+def _update_values(T: type, given, columns: list[str], i: Literal[int] = 0):
+    """Returns the values to change for the fields from `i` on, and adds their columns."""
+    if static.len(given.values()) == 0:
+        compile_error("update() needs a value for at least one field")
+    if static.len(_given_fields(T, given)) != static.len(given.values()):
+        compile_error("update() got a value for a name that is not a field of '" + T.__name__ + "'")
+    if isinstance(_attribute(T, i), NoneType):
+        return ()
+    else:
+        name: Literal[str] = _attribute(T, i).NAME
+        if name in given:
+            _check_update_value(T, name, given[name])
+            columns.append(name)
+            return (given[name], *_update_values(T, given, columns, i + 1))
+        else:
+            return _update_values(T, given, columns, i + 1)
+
+def _as_field(value, V: type):
+    """`value` as a field of type `V` holds it: an int given for a float is converted."""
+    if isinstance(value, NoneType):
+        return None
+    elif isinstance(value, Optional):
+        converted: Optional[V] = None
+        if value is not None:
+            converted = _as_field(value.__val__(), V)
+        return converted
+    elif isinstance(V, float):
+        return float(value)
+    else:
+        return value
+
+def _key_condition(T: type) -> str:
+    return f" WHERE {_driver().quote(_primary_key(T).NAME)} = ?"
+
+async def _update(T: type, columns: list[str], where: str, *args):
+    driver = _driver()
+    changes = ", ".join([f"{driver.quote(column)} = ?" for column in columns])
+    reply = await _db()._run(f"UPDATE {driver.quote(_table(T))} SET {changes}{where}", *args)
+    return reply.matched_rows
+
+async def _delete(T: type, where: str, *args):
+    reply = await _db()._run(f"DELETE FROM {_driver().quote(_table(T))}{where}", *args)
+    return reply.matched_rows
+
 # The largest that MySQL, SQLite and PostgreSQL all accept.
 _NO_LIMIT = 9223372036854775807
 
@@ -307,8 +385,9 @@ def _not_negative(method: str, count: int) -> int:
     return count
 
 class Query:
-    """Reads and creates rows of `M`. Each method returns a new query, so one can be
-    the start of several. `A` holds the types of the values, so it changes too."""
+    """Reads, creates, changes and deletes rows of `M`. A method that is not async
+    returns a new query, so one can be the start of several. `A` holds the types of
+    the values, so it changes too."""
     M: type
     A: type
     # Columns, and whether their value can be NULL.
@@ -414,6 +493,46 @@ class Query:
             inserted = db._driver.created_key(reply, inserted)
         sql = f"{_select(M)} WHERE {db._driver.quote(key.NAME)} = ?"
         return (await _fetch(M, sql, inserted))[0]
+
+    async def update(self, **values):
+        """Changes the given fields of every row that matches where(), and returns how
+        many matched. Rows that already had the new values count too."""
+        if static.len(self._args) == 0:
+            compile_error("update() needs where(); use update_all() to change every row")
+        self._check_only_where("update")
+        return await self._change(**values)
+
+    async def update_all(self, **values):
+        """Changes the given fields of every row of the table, and returns how many there are."""
+        if static.len(self._args) != 0:
+            compile_error("update_all() cannot follow where(); use update()")
+        self._check_only_where("update_all")
+        return await self._change(**values)
+
+    async def delete(self):
+        """Deletes every row that matches where(), and returns how many."""
+        if static.len(self._args) == 0:
+            compile_error("delete() needs where(); use delete_all() to delete every row")
+        self._check_only_where("delete")
+        return await _delete(M, self._where(), *self._args)
+
+    async def delete_all(self):
+        """Deletes every row of the table, and returns how many."""
+        if static.len(self._args) != 0:
+            compile_error("delete_all() cannot follow where(); use delete()")
+        self._check_only_where("delete_all")
+        return await _delete(M, "")
+
+    async def _change(self, **values):
+        columns: list[str] = []
+        args = _update_values(M, values, columns)
+        return await _update(M, columns, self._where(), *args, *self._args)
+
+    def _check_only_where(self, method: str):
+        # Ignoring a limit would change more rows than the query describes, and
+        # PostgreSQL has no UPDATE or DELETE with one.
+        if self._relations or self._order or self._limit is not None or self._offset > 0:
+            raise ValueError(f"{method}() cannot follow with_(), order_by(), limit() or offset()")
 
     def _copy(self):
         return Query[M, A](self._conditions, self._args, self._relations, self._order, self._limit, self._offset)
