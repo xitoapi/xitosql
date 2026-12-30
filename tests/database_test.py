@@ -400,6 +400,124 @@ async def test_optional_params(db):
 
     assert (await number(db, "SELECT COUNT(*) n FROM items")) == 3
 
+async def test_duplicate_columns_and_positional_access(db):
+    rows = await db.fetch("SELECT 1 AS id, 2 AS id")
+    assert len(rows) == 1
+    row = rows[0]
+    assert len(row) == 2
+    assert row.columns == ["id", "id"]
+    assert row.get_int(0) == 1
+    assert row.get_int(1) == 2
+    assert row.get_str(0) == "1"
+    assert row.get_str(1) == "2"
+
+    for getter in (
+        lambda: row.get_int("id"),
+        lambda: row.get_str("id"),
+        lambda: row.get_float("id"),
+        lambda: row.get_bool("id"),
+        lambda: row.get_bytes("id"),
+        lambda: row.is_null("id"),
+    ):
+        try:
+            getter()
+            assert False
+        except ValueError as e:
+            msg = str(e)
+            assert "id" in msg and "AS" in msg and "positional" in msg
+
+    try:
+        row.get_int("missing")
+        assert False
+    except KeyError:
+        pass
+
+    for bad_index in (-1, 2):
+        try:
+            row.get_int(bad_index)
+            assert False
+        except IndexError:
+            pass
+
+    mixed = (await db.fetch("SELECT 1 AS id, 'alice' AS name, 2 AS id"))[0]
+    assert mixed.get_str("name") == "alice"
+    assert mixed.get_int(0) == 1
+    assert mixed.get_str(1) == "alice"
+    assert mixed.get_int(2) == 2
+    try:
+        mixed.get_int("id")
+        assert False
+    except ValueError as e:
+        assert "id" in str(e)
+
+    typed = (await db.fetch(
+        "SELECT ? i, ? f, ? s, ? b, ? t, ? z",
+        -9, 3.5, "hello", b"\x00\xab", True, None,
+    ))[0]
+    assert len(typed) == 6
+    assert typed.get_int(0) == -9
+    assert typed.get_float(1) == 3.5
+    assert typed.get_str(2) == "hello"
+    assert typed.get_bytes(3) == b"\x00\xab"
+    assert typed.get_bool(4)
+    assert typed.is_null(5) and not typed.is_null(0)
+    try:
+        typed.get_int(5)
+        assert False
+    except ValueError as e:
+        assert "column 5 is NULL" in str(e)
+
+    await db.execute("DROP TABLE IF EXISTS join_books, join_authors")
+    await db.execute("CREATE TABLE join_authors (id INT PRIMARY KEY, name VARCHAR(50))")
+    await db.execute("CREATE TABLE join_books (id INT PRIMARY KEY, author_id INT, name VARCHAR(50), pages INT)")
+    await db.execute("INSERT INTO join_authors (id, name) VALUES (1, 'Ada'), (2, 'Grace')")
+    await db.execute("INSERT INTO join_books (id, author_id, name, pages) VALUES (10, 1, 'Notes', 42)")
+
+    joined = await db.fetch(
+        "SELECT a.id, a.name, b.id, b.name, b.pages "
+        "FROM join_authors a LEFT JOIN join_books b ON b.author_id = a.id "
+        "ORDER BY a.id"
+    )
+    assert len(joined) == 2
+
+    first = joined[0]
+    assert first.columns == ["id", "name", "id", "name", "pages"]
+    assert first.get_int("pages") == 42
+    assert first.get_int(0) == 1
+    assert first.get_str(1) == "Ada"
+    assert first.get_int(2) == 10
+    assert first.get_str(3) == "Notes"
+    assert first.get_int(4) == 42
+    try:
+        first.get_int("id")
+        assert False
+    except ValueError as e:
+        assert "id" in str(e)
+    try:
+        first.get_str("name")
+        assert False
+    except ValueError as e:
+        assert "name" in str(e)
+
+    second = joined[1]
+    assert second.get_int(0) == 2
+    assert second.get_str(1) == "Grace"
+    assert second.is_null(2)
+    assert second.is_null(3)
+    assert second.is_null("pages")
+    try:
+        second.is_null("id")
+        assert False
+    except ValueError as e:
+        assert "id" in str(e)
+    try:
+        second.get_int(2)
+        assert False
+    except ValueError as e:
+        assert "column 2 is NULL" in str(e)
+
+    await db.execute("DROP TABLE IF EXISTS join_books, join_authors")
+
 async def query_posts(runner, author_id: Optional[int], published: Optional[bool],
                       tags: Optional[List[str]], title: Optional[str], min_score: Optional[float]):
     clauses: List[str] = []
@@ -535,6 +653,7 @@ async def main():
     await db.execute("CREATE PROCEDURE two_results() BEGIN SELECT 1 n; SELECT 2 n; END")
     await test_values(db)
     await test_optional_params(db)
+    await test_duplicate_columns_and_positional_access(db)
     await test_dynamic_params(db)
     await test_injection(db)
     await test_results(db)

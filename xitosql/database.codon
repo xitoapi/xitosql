@@ -20,38 +20,58 @@ class Row:
         self._reply = reply
         self._index = index
 
-    def _value(self, name: str):
-        column = self._reply.columns.get(name, -1)
-        if column < 0:
-            raise KeyError(name)
-        return self._reply.rows[self._index][column]
+    def __len__(self) -> int:
+        return len(self._reply.rows[self._index])
 
-    def _text(self, name: str) -> str:
-        value = self._value(name)
+    @property
+    def columns(self) -> list[str]:
+        return list(self._reply.column_names)
+
+    def _resolve(self, column) -> int:
+        if isinstance(column, bool):
+            raise TypeError("column must be a str or int")
+        if isinstance(column, int):
+            width = len(self._reply.rows[self._index])
+            if column < 0 or column >= width:
+                raise IndexError(f"column index {column} out of range")
+            return column
+        if isinstance(column, str):
+            return self._reply._column_index(column)
+        raise TypeError("column must be a str or int")
+
+    def _label(self, column) -> str:
+        if isinstance(column, int):
+            return f"column {column}"
+        return str(column)
+
+    def _value(self, column):
+        return self._reply.rows[self._index][self._resolve(column)]
+
+    def _text(self, column) -> str:
+        value = self._value(column)
         if value is None:
-            raise ValueError(f"{name} is NULL")
+            raise ValueError(f"{self._label(column)} is NULL")
         return value.decode()
 
-    def is_null(self, name: str) -> bool:
-        return self._value(name) is None
+    def is_null(self, column) -> bool:
+        return self._value(column) is None
 
-    def get_str(self, name: str) -> str:
-        """Any column as MySQL writes it, for example `2026-01-31 09:00:00`."""
-        return self._text(name)
+    def get_str(self, column) -> str:
+        return self._text(column)
 
-    def get_int(self, name: str) -> int:
-        return int(self._text(name))
+    def get_int(self, column) -> int:
+        return int(self._text(column))
 
-    def get_float(self, name: str) -> float:
-        return float(self._text(name))
+    def get_float(self, column) -> float:
+        return float(self._text(column))
 
-    def get_bool(self, name: str) -> bool:
-        return int(self._text(name)) != 0
+    def get_bool(self, column) -> bool:
+        return int(self._text(column)) != 0
 
-    def get_bytes(self, name: str) -> bytes:
-        value = self._value(name)
+    def get_bytes(self, column) -> bytes:
+        value = self._value(column)
         if value is None:
-            raise ValueError(f"{name} is NULL")
+            raise ValueError(f"{self._label(column)} is NULL")
         return value
 
 class Result:
