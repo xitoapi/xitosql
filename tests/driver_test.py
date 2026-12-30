@@ -15,9 +15,11 @@ class FakeConnection(Connection):
     _log: List[str]
     _losses: List[int]
     _failing: List[str]
+    _failure: int
 
-    def __init__(self, log: List[str], losses: List[int], failing: List[str]):
+    def __init__(self, log: List[str], losses: List[int], failing: List[str], failure: int):
         super().__init__()
+        self._failure = failure
         self._failing = failing
         self._log = log
         self._losses = losses
@@ -32,7 +34,7 @@ class FakeConnection(Connection):
             self.ready = False
             raise ConnectionLost("gone")
         if sql in self._failing:
-            raise MySQLError("failed", 1)
+            raise MySQLError("failed", self._failure)
         reply = Reply()
         if " RETURNING " in sql:
             reply._add_column("id")
@@ -55,16 +57,19 @@ class FakeDriver(Driver):
     losses: List[int]
     # Statements that fail and leave the connection ready.
     failing: List[str]
+    # Their error code.
+    failure: int
 
     def __init__(self):
         super().__init__()
+        self.failure = 1
         self.failing = ["FAIL"]
         self.log = []
         self.losses = []
 
     async def connect(self, config: DatabaseConfig, timeout: float) -> Coroutine[Connection]:
         self.log.append("connect")
-        conn: Connection = FakeConnection(self.log, self.losses, self.failing)
+        conn: Connection = FakeConnection(self.log, self.losses, self.failing, self.failure)
         return conn
 
     def quote(self, name: str) -> str:
@@ -144,6 +149,13 @@ async def test_only_reads_run_again():
     assert driver.log == ["DELETE [0]"]
     db.close()
 
+async def expect_not_open(statement):
+    try:
+        await statement
+        assert False
+    except MySQLError as e:
+        assert "not open" in str(e)
+
 async def test_transaction_ended_by_an_error():
     db, driver = fake_database()
     async with db.transaction() as tx:
@@ -181,6 +193,22 @@ async def test_failed_commit_rolls_back():
     assert driver.log == ["connect", "BEGIN [0]", "COMMIT [0]", "ROLLBACK [0]"]
     db.close()
 
+async def test_failed_commit_ends_the_transaction():
+    db, driver = fake_database()
+    driver.failing.append("COMMIT")
+    # `transaction_ended` is False for this error.
+    driver.failure = 2
+    async with db.transaction() as tx:
+        try:
+            await tx.commit()
+            assert False
+        except MySQLError as e:
+            assert e.code == 2
+        await expect_not_open(tx.execute("DELETE"))
+        await expect_not_open(tx.commit())
+    assert driver.log == ["connect", "BEGIN [0]", "COMMIT [0]", "ROLLBACK [0]"]
+    db.close()
+
 async def test_failed_rollback_closes_the_connection():
     db, driver = fake_database()
     driver.failing.append("ROLLBACK")
@@ -196,6 +224,7 @@ async def main():
     await test_transaction_ended_by_an_error()
     await test_finished_transactions_send_nothing_more()
     await test_failed_commit_rolls_back()
+    await test_failed_commit_ends_the_transaction()
     await test_failed_rollback_closes_the_connection()
 
 test_mysql_sql()

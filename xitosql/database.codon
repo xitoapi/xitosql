@@ -383,8 +383,9 @@ class Transaction:
                 await conn.commit(self._db.query_timeout)
             else:
                 await conn.rollback(self._db.query_timeout)
-        except MySQLError as error:
-            self._check_ended(conn, error)
+        except MySQLError:
+            # MySQL also ends the transaction on most errors of a COMMIT.
+            self._open = False
             raise
         self._open = False
         self._finished = True

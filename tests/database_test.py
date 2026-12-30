@@ -173,6 +173,7 @@ async def lock_timeout(db, caught: bool):
                 raise
         await expect_not_open(tx.execute("UPDATE digits SET m = m + 1 WHERE n = 3"))
         await expect_not_open(tx.commit())
+        await expect_not_open(tx.rollback())
 
 async def test_lock_timeout(observer):
     db = database(1)
