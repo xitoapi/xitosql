@@ -1,6 +1,10 @@
 from typing import List, Optional
 from xitosql import Param, Params
-from xitosql.sql import bind, is_read
+from xitosql.mysql import bind as bind_params
+from xitosql.sql import is_read, to_params
+
+def bind(sql: str, backslashes: bool, *args) -> str:
+    return bind_params(sql, backslashes, to_params(*args))
 
 class Unsupported:
     x: int

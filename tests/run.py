@@ -223,12 +223,12 @@ def main():
         subprocess.run(command, check=True, timeout=120)
 
     with tempfile.TemporaryDirectory() as tmp:
-        for name in ("sql_fixture", "bind_test", "url_test", "row_test", "database_test", "orm_test", "app_fixture"):
+        for name in ("sql_fixture", "bind_test", "url_test", "row_test", "driver_test", "database_test", "orm_test", "app_fixture"):
             run(XITO, "build", TESTS / f"{name}.py", "-o", f"{tmp}/{name}")
         helper = f"{tmp}/sql_fixture"
         sql(helper, "CREATE DATABASE IF NOT EXISTS xito_test")
         check("cpython guard", test_cpython_guard)
-        for name in ("bind_test", "url_test", "row_test", "database_test", "orm_test"):
+        for name in ("bind_test", "url_test", "row_test", "driver_test", "database_test", "orm_test"):
             check(name, lambda name=name: run(f"{tmp}/{name}"))
         check("model mistakes", lambda: test_model_mistakes(tmp))
         check("workers", lambda: test_workers(f"{tmp}/app_fixture"))

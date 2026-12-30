@@ -71,6 +71,8 @@ _DIALECTS: dict[str, DialectSpec] = {
     "mysql": DialectSpec("mysql", 3306, "root", ["libmysqlclient"]),
 }
 
+DEFAULT_DIALECT = "mysql"
+
 def _hex_value(code: int) -> int:
     if 48 <= code <= 57:
         return code - 48

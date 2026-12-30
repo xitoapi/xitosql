@@ -1,7 +1,6 @@
-"""Puts values into SQL. MySQL's client library cannot run prepared statements
-without blocking, so values are written into the statement as literals."""
+"""The values of a query. Drivers get them as a list of `Param`, because a method
+that differs between drivers cannot take values of any type."""
 import internal.static as static
-import math
 from typing import List, Optional
 
 _KIND_NULL: Literal[int] = 0
@@ -100,102 +99,16 @@ class Params:
     def __iter__(self):
         return iter(self._items)
 
-def _param_literal(param: Param, backslashes: bool) -> str:
-    kind = param._kind
-    if kind == _KIND_NULL:
-        return _literal(None, backslashes)
-    elif kind == _KIND_BOOL:
-        return _literal(param._bool, backslashes)
-    elif kind == _KIND_INT:
-        return _literal(param._int, backslashes)
-    elif kind == _KIND_FLOAT:
-        return _literal(param._float, backslashes)
-    elif kind == _KIND_STR:
-        return _literal(param._str, backslashes)
-    elif kind == _KIND_BYTES:
-        return _literal(param._bytes, backslashes)
-    elif kind == _KIND_LIST:
-        items = param._items
-        if items is None or not items:
-            raise ValueError("cannot use an empty list in a query")
-        return ",".join([_param_literal(item, backslashes) for item in items])
-    raise TypeError("cannot use this type in a query")
-
-def _literal(value, backslashes: bool) -> str:
-    if isinstance(value, Param):
-        return _param_literal(value, backslashes)
-    if isinstance(value, Params):
-        raise TypeError("Params must be passed as the sole parameter argument")
-    if isinstance(value, Optional):
-        return "NULL" if value is None else _literal(value.__val__(), backslashes)
-    if value is None:
-        return "NULL"
-    elif isinstance(value, bool):
-        return "1" if value else "0"
-    elif isinstance(value, int):
-        return str(value)
-    elif isinstance(value, float):
-        if math.isnan(value) or math.isinf(value):
-            raise ValueError("MySQL cannot store nan or inf")
-        text = str(value)
-        # Without an exponent MySQL would read a DECIMAL.
-        return text if "e" in text else text + "e0"
-    elif isinstance(value, str):
-        text = value.replace("'", "''")
-        return "'" + (text.replace("\\", "\\\\") if backslashes else text) + "'"
-    elif isinstance(value, bytes):
-        return "X'" + value.hex() + "'"
-    elif isinstance(value, list):
-        if not value:
-            raise ValueError("cannot use an empty list in a query")
-        return ",".join([_literal(item, backslashes) for item in value])
-    else:
-        raise TypeError("cannot use this type in a query")
-
-def _skip(sql: str, start: int, backslashes: bool) -> int:
-    """Returns the end of the string, name or comment at `start`, or `start`."""
-    char = sql[start]
-    end = len(sql)
-    if char == "'" or char == '"' or char == "`":
-        i = start + 1
-        while i < end and sql[i] != char:
-            i += 2 if sql[i] == "\\" and backslashes and char != "`" else 1
-        return min(i + 1, end)
-    if sql[start:start + 2] == "/*":
-        close = sql.find("*/", start + 2)
-        return end if close < 0 else close + 2
-    # MySQL needs a space or control character after `--`; `5--1` is arithmetic.
-    dashes = sql[start:start + 2] == "--" and (start + 2 == end or sql[start + 2] <= " ")
-    if char == "#" or dashes:
-        close = sql.find("\n", start)
-        return end if close < 0 else close
-    return start
-
-def _literals(backslashes: bool, *args) -> List[str]:
+def to_params(*args) -> List[Param]:
     if static.len(args) == 1:
         if isinstance(args[0], Params):
-            return [_param_literal(item, backslashes) for item in args[0]._items]
-    return [_literal(arg, backslashes) for arg in args]
-
-def bind(sql: str, backslashes: bool, *args) -> str:
-    """Replaces each `?` outside strings, names and comments with a value."""
-    literals = _literals(backslashes, *args)
-    parts: list[str] = []
-    used = copied = i = 0
-    while i < len(sql):
-        if sql[i] == "?":
-            if used < len(literals):
-                parts.append(sql[copied:i])
-                parts.append(literals[used])
-            used += 1
-            i += 1
-            copied = i
-        else:
-            i = max(_skip(sql, i, backslashes), i + 1)
-    if used != len(literals):
-        raise ValueError(f"the query has {used} placeholders, but {len(literals)} values were given")
-    parts.append(sql[copied:])
-    return "".join(parts)
+            return args[0]._items
+    params = List[Param]()
+    for arg in args:
+        if isinstance(arg, Params):
+            raise TypeError("Params must be passed as the sole parameter argument")
+        params.append(Param(arg))
+    return params
 
 def is_read(sql: str) -> bool:
     return sql.lstrip()[:6].upper() == "SELECT"

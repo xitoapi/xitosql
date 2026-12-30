@@ -1,0 +1,159 @@
+"""Runs the shared code on a driver that is not MySQL, to show that it does not
+depend on MySQL's syntax, errors or generated keys."""
+from typing import List, Optional
+from xito.loop import IOLoop
+from xitosql import ConnectionLost, Database, Field, Model, MySQLError, Param
+from xitosql.connection import Connection, Driver, Reply
+from xitosql.mysql import MySQL
+from xitosql.url import DatabaseConfig
+
+class Note(Model):
+    id: int = Field(primary_key=True)
+    text: str | None
+
+class FakeConnection(Connection):
+    _log: List[str]
+    _losses: List[int]
+
+    def __init__(self, log: List[str], losses: List[int]):
+        super().__init__()
+        self._log = log
+        self._losses = losses
+
+    def usable(self) -> bool:
+        return True
+
+    async def query(self, sql: str, params: List[Param], timeout: float) -> Coroutine[Reply]:
+        self._log.append(f"{sql} [{len(params)}]")
+        if self._losses:
+            self._losses.pop()
+            self.ready = False
+            raise ConnectionLost("gone")
+        if sql == "FAIL":
+            raise MySQLError("failed", 1)
+        reply = Reply()
+        if " RETURNING " in sql:
+            reply._add_column("id")
+            reply.rows.append([Optional[bytes](b"42")])
+        elif sql.startswith("SELECT"):
+            reply._add_column("id")
+            reply._add_column("text")
+            reply.rows.append([Optional[bytes](b"42"), None])
+        return reply
+
+    def transaction_ended(self, error: MySQLError) -> bool:
+        return error.code == 1
+
+    def close(self):
+        self.ready = False
+
+class FakeDriver(Driver):
+    log: List[str]
+    # An item for each query that loses its connection.
+    losses: List[int]
+
+    def __init__(self):
+        super().__init__()
+        self.log = []
+        self.losses = []
+
+    async def connect(self, config: DatabaseConfig, timeout: float) -> Coroutine[Connection]:
+        self.log.append("connect")
+        conn: Connection = FakeConnection(self.log, self.losses)
+        return conn
+
+    def quote(self, name: str) -> str:
+        return f'"{name}"'
+
+    def null_safe_equal(self, column: str) -> str:
+        return f"{self.quote(column)} IS NOT DISTINCT FROM ?"
+
+    def insert(self, table: str, columns: List[str], key: str) -> str:
+        if not columns:
+            return f"INSERT INTO {self.quote(table)} DEFAULT VALUES RETURNING {self.quote(key)}"
+        names = ", ".join([self.quote(column) for column in columns])
+        return f"INSERT INTO {self.quote(table)} ({names}) VALUES (?) RETURNING {self.quote(key)}"
+
+    def created_key(self, reply: Reply, given: Optional[int]) -> Optional[int]:
+        value = reply.rows[0][0]
+        return int(value.decode()) if value is not None else None
+
+def fake_database():
+    db = Database(pool_size=1, connect_timeout=0.2)
+    driver = FakeDriver()
+    db._driver = driver
+    return db, driver
+
+def test_mysql_sql():
+    driver = MySQL()
+    assert driver.quote("name") == "`name`"
+    assert driver.null_safe_equal("name") == "`name` <=> ?"
+    assert driver.insert("users", ["id", "name"], "id") == "INSERT INTO `users` (`id`, `name`) VALUES (?, ?)"
+    assert driver.insert("users", [], "id") == "INSERT INTO `users` () VALUES ()"
+
+def test_mysql_created_key():
+    driver = MySQL()
+    reply = Reply()
+    reply.last_insert_id = 5
+    assert driver.created_key(reply, None) == 5
+    assert driver.created_key(reply, 0) == 5, "MySQL generates a key for 0"
+    assert driver.created_key(reply, 9) == 9
+    reply.last_insert_id = 0
+    assert driver.created_key(reply, 0) == 0
+
+async def test_models_use_the_driver():
+    before = Note.query().where("text", None)
+    db, driver = fake_database()
+    Model.use(db)
+    assert before._select() == 'SELECT "id", "text" FROM "notes" WHERE "text" IS NOT DISTINCT FROM ?'
+    assert Note.query().where("id", 1)._select() == 'SELECT "id", "text" FROM "notes" WHERE "id" = ?'
+    assert (await Note.query().create()).id == 42
+    assert (await Note.query().create(text="x")).id == 42
+    read = 'SELECT "id", "text" FROM "notes" WHERE "id" = ? [1]'
+    assert driver.log == [
+        "connect",
+        'INSERT INTO "notes" DEFAULT VALUES RETURNING "id" [0]', read,
+        'INSERT INTO "notes" ("text") VALUES (?) RETURNING "id" [1]', read,
+    ]
+    db.close()
+
+async def test_only_reads_run_again():
+    db, driver = fake_database()
+    driver.losses.append(1)
+    assert len(await db.fetch("SELECT ?", 1)) == 1
+    assert driver.log == ["connect", "SELECT ? [1]", "connect", "SELECT ? [1]"]
+    driver.log.clear()
+    driver.losses.append(1)
+    try:
+        await db.execute("DELETE")
+        assert False
+    except ConnectionLost:
+        pass
+    assert driver.log == ["DELETE [0]"]
+    db.close()
+
+async def test_transaction_ended_by_an_error():
+    db, driver = fake_database()
+    async with db.transaction() as tx:
+        try:
+            await tx.execute("FAIL")
+            assert False
+        except MySQLError as e:
+            assert e.code == 1
+        try:
+            await tx.execute("DELETE")
+            assert False
+        except MySQLError as e:
+            assert "not open" in str(e)
+    assert driver.log == ["connect", "BEGIN [0]", "FAIL [0]"]
+    db.close()
+
+async def main():
+    await test_models_use_the_driver()
+    await test_only_reads_run_again()
+    await test_transaction_ended_by_an_error()
+
+test_mysql_sql()
+test_mysql_created_key()
+IOLoop().run(main())
+print("driver_test ok")
