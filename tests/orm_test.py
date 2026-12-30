@@ -362,6 +362,12 @@ async def test_update_every_type():
         assert found.status == "it's \\ ? `x`"
     assert await ReviewLog.query().where("code", "a").count() == 1
     reading = await Reading.query().create()
+    whole: int | None = 7
+    await reading.update(value=whole)
+    assert reading.value == 7.0 and (await Reading.query().first()).value == 7.0
+    whole = None
+    await reading.update(value=whole)
+    assert reading.value is None and (await Reading.query().first()).value is None
     await reading.update(value=2)
     assert reading.value == 2.0 and (await Reading.query().first()).value == 2.0
 
@@ -451,6 +457,25 @@ async def test_foreign_keys():
     assert book.author_id == author.id, "a failed update leaves the object"
     assert await book.delete() == 1 and await author.delete() == 1
 
+async def test_numbers_do_not_match_text(db):
+    await seed(db)
+    for value in (Param(0), Param(0.0), Param(False)):
+        try:
+            User.query().where("name", value)
+            assert False
+        except TypeError as e:
+            assert str(e) == "'name' of 'User' is text, so where() needs a str", str(e)
+        try:
+            ReviewLog.query().where("data", value)
+            assert False
+        except TypeError as e:
+            assert str(e) == "'data' of 'ReviewLog' is bytes, so where() needs bytes or a str", str(e)
+    await User.query().where("id", 1).update(name="0")
+    assert await User.query().where("name", Param("0")).where("id", Param(1)).delete() == 1
+    await ReviewLog.query().update_all(data=b"x")
+    assert await ReviewLog.query().where("data", b"y").delete() == 0
+    assert await ReviewLog.query().where("data", Param(b"x")).count() == await ReviewLog.query().where("data", "x").count()
+
 async def rename(id: int, name: str):
     user = await User.query().where("id", id).first()
     return await user.update(name=name)
@@ -506,6 +531,7 @@ async def main():
     await test_change_the_whole_table(db)
     await test_queries_that_cannot_change_rows(db)
     await test_foreign_keys()
+    await test_numbers_do_not_match_text(db)
     await test_concurrent_changes(db)
     db.close()
 

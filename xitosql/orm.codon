@@ -5,7 +5,7 @@ from typing import Optional
 
 from .connection import Driver
 from .database import Database, Row, driver_for
-from .sql import Param, _KIND_LIST
+from .sql import Param, _KIND_BOOL, _KIND_FLOAT, _KIND_INT, _KIND_LIST
 from .url import DEFAULT_DIALECT
 
 _database: Optional[Database] = None
@@ -70,12 +70,12 @@ class Model:
 
     @staticmethod
     def query(Self: type = Model):
-        _check_relations(Self)
+        _check_model(Self)
         return Query[Self, type(())]([], (), [], [], None, 0)
 
     def with_(self, *relations):
         """Loads relations onto this instance with `await user.with_(User.posts).get()`."""
-        _check_relations(type(self))
+        _check_model(type(self))
         return _Loader[type(self)](self, _relation_names(type(self), *relations))
 
     async def update(self, **values):
@@ -176,8 +176,11 @@ def _primary_key(T: type):
     else:
         return _find_primary_key(T)
 
-def _check_relations(T: type):
+def _check_model(T: type):
     for i, name, value in static.vars(T.__new__(), with_index=True):
+        # The field would replace the method.
+        if name == "update" or name == "delete":
+            compile_error("'" + T.__name__ + "' cannot have a field named '" + name + "', a method of Model")
         if _is_relation(T, i):
             relation = _default(T, i)
             local = _field(T, relation.LOCAL)
@@ -350,7 +353,7 @@ def _update_values(T: type, given, columns: list[str], i: Literal[int] = 0):
             return _update_values(T, given, columns, i + 1)
 
 def _as_field(value, V: type):
-    """`value` as a field of type `V` holds it: an int given for a float is converted."""
+    """`value` as a field of type `V` holds it. An Optional[int] is no Optional[float]."""
     if isinstance(value, NoneType):
         return None
     elif isinstance(value, Optional):
@@ -358,8 +361,6 @@ def _as_field(value, V: type):
         if value is not None:
             converted = _as_field(value.__val__(), V)
         return converted
-    elif isinstance(V, float):
-        return float(value)
     else:
         return value
 
@@ -383,6 +384,15 @@ def _not_negative(method: str, count: int) -> int:
     if count < 0:
         raise ValueError(f"{method}() needs a number that is not negative, not {count}")
     return count
+
+def _check_not_number(value, message: Literal[str]):
+    if isinstance(value, Param):
+        if value._kind in (_KIND_BOOL, _KIND_INT, _KIND_FLOAT):
+            raise TypeError(message)
+    else:
+        given = _found("", value)
+        if isinstance(given.V, int) or isinstance(given.V, float) or isinstance(given.V, bool):
+            compile_error(message)
 
 class Query:
     """Reads, creates, changes and deletes rows of `M`. A method that is not async
@@ -417,10 +427,11 @@ class Query:
         if isinstance(value, Param):
             if value._kind == _KIND_LIST:
                 raise TypeError("where() takes one value, not a list")
+        # MySQL would compare as numbers, where most texts equal 0.
         if isinstance(field, _Found[column, str]):
-            # MySQL would compare as numbers, where most texts equal 0.
-            if isinstance(given.V, int) or isinstance(given.V, float) or isinstance(given.V, bool):
-                compile_error("'" + column + "' of '" + M.__name__ + "' is text, so where() needs a str")
+            _check_not_number(value, "'" + column + "' of '" + M.__name__ + "' is text, so where() needs a str")
+        elif isinstance(field, _Found[column, bytes]):
+            _check_not_number(value, "'" + column + "' of '" + M.__name__ + "' is bytes, so where() needs bytes or a str")
         # `=` never matches NULL, and an Optional or a Param may hold None at run time.
         nullable = isinstance(value, Optional) or isinstance(value, NoneType) or isinstance(value, Param)
         args = (*self._args, value)

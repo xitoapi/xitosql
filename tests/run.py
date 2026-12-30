@@ -126,6 +126,7 @@ class User(Model):
     name: str | None
     email: str = ""
     active: bool = True
+    photo: bytes | None
     {field}
 
 async def main():
@@ -149,6 +150,12 @@ MODEL_MISTAKES = [
     ("", "await User.query().where('nam', 'x').get()", "'User' has no field 'nam'"),
     ("", "await User.query().where('id', [1, 2]).get()", "where() takes one value"),
     ("", "await User.query().where('name', 0).get()", "'name' of 'User' is text, so where() needs a str"),
+    ("", "await User.query().where('photo', 0).delete()", "'photo' of 'User' is bytes, so where() needs bytes or a str"),
+    ("", "await User.query().where('photo', 0.5).get()", "'photo' of 'User' is bytes, so where() needs bytes or a str"),
+    ("", "await User.query().where('photo', False).update(name='x')",
+     "'photo' of 'User' is bytes, so where() needs bytes or a str"),
+    ("update: bool", "await User.query().get()", "'User' cannot have a field named 'update', a method of Model"),
+    ("delete: bool = False", "await User.query().create()", "'User' cannot have a field named 'delete', a method of Model"),
     ("", "await User.query().order_by('nam').get()", "'User' has no field 'nam'"),
     ("", "await User.query().order_by('id desc').get()", "'User' has no field 'id desc'"),
     ("posts: list[Post] | None = HasMany(model=Post, foreign_key='user_id', local_key='id')",
