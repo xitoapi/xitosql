@@ -5,7 +5,7 @@ from typing import Optional
 
 from .connection import Driver
 from .database import Database, Row, driver_for
-from .sql import Param, _KIND_BOOL, _KIND_FLOAT, _KIND_INT, _KIND_LIST
+from .sql import Param, _KIND_BOOL, _KIND_BYTES, _KIND_FLOAT, _KIND_INT, _KIND_NULL, _KIND_STR
 from .url import DEFAULT_DIALECT
 
 _database: Optional[Database] = None
@@ -176,13 +176,18 @@ def _primary_key(T: type):
     else:
         return _find_primary_key(T)
 
-def _check_model(T: type):
-    for i, name, value in static.vars(T.__new__(), with_index=True):
+def _check_field_names(T: type):
+    for name, _ in static.vars(T.__new__()):
         # The field would replace the method.
         if name == "update" or name == "delete":
             compile_error("'" + T.__name__ + "' cannot have a field named '" + name + "', a method of Model")
+
+def _check_model(T: type):
+    _check_field_names(T)
+    for i, name, value in static.vars(T.__new__(), with_index=True):
         if _is_relation(T, i):
             relation = _default(T, i)
+            _check_field_names(relation.M)
             local = _field(T, relation.LOCAL)
             foreign = _field(relation.M, relation.FOREIGN)
             if not isinstance(local, _Found[relation.LOCAL, foreign.V]):
@@ -385,14 +390,43 @@ def _not_negative(method: str, count: int) -> int:
         raise ValueError(f"{method}() needs a number that is not negative, not {count}")
     return count
 
-def _check_not_number(value, message: Literal[str]):
-    if isinstance(value, Param):
-        if value._kind in (_KIND_BOOL, _KIND_INT, _KIND_FLOAT):
-            raise TypeError(message)
+def _where_needs(column: Literal[str], model: Literal[str], kind: Literal[str]) -> Literal[str]:
+    return "'" + column + "' of '" + model + "' is " + kind + ", so where() needs "
+
+def _check_where_value(T: type, column: Literal[str], value):
+    """Decides alone which values where() takes, and refuses all others. A Param is
+    checked at run time, everything else when compiling."""
+    if isinstance(value, Optional):
+        if value is not None:
+            _check_where_value(T, column, value.__val__())
+    elif isinstance(value, Param):
+        _check_where_param(T, column, value)
+    elif isinstance(value, Union):
+        for _, V in static.vars_types(value, with_index=True):
+            _check_where_type(T, column, V)
     else:
-        given = _found("", value)
-        if isinstance(given.V, int) or isinstance(given.V, float) or isinstance(given.V, bool):
-            compile_error(message)
+        _check_where_type(T, column, type(value))
+
+# MySQL would compare a text with a number as numbers, where most texts equal 0.
+def _check_where_type(T: type, column: Literal[str], V: type):
+    if isinstance(V, int) or isinstance(V, float) or isinstance(V, bool):
+        field = _field(T, column)
+        if isinstance(field.V, str):
+            compile_error(_where_needs(column, T.__name__, "text") + "a str")
+        elif isinstance(field.V, bytes):
+            compile_error(_where_needs(column, T.__name__, "bytes") + "bytes or a str")
+    elif not (isinstance(V, str) or isinstance(V, bytes) or isinstance(V, NoneType)):
+        compile_error("where() takes one value of type str, bytes, int, float, bool, Param or None")
+
+def _check_where_param(T: type, column: Literal[str], param: Param):
+    if param._kind in (_KIND_BOOL, _KIND_INT, _KIND_FLOAT):
+        field = _field(T, column)
+        if isinstance(field.V, str):
+            raise TypeError(_where_needs(column, T.__name__, "text") + "a str")
+        elif isinstance(field.V, bytes):
+            raise TypeError(_where_needs(column, T.__name__, "bytes") + "bytes or a str")
+    elif param._kind not in (_KIND_STR, _KIND_BYTES, _KIND_NULL):
+        raise TypeError("where() takes one value, not a list")
 
 class Query:
     """Reads, creates, changes and deletes rows of `M`. A method that is not async
@@ -420,18 +454,8 @@ class Query:
 
     def where(self, column: Literal[str], value):
         """Keeps rows whose `column` equals `value`; None matches NULL."""
-        field = _field(M, column)
-        given = _found(column, value)
-        if isinstance(given.V, list):
-            compile_error("where() takes one value, not a list")
-        if isinstance(value, Param):
-            if value._kind == _KIND_LIST:
-                raise TypeError("where() takes one value, not a list")
-        # MySQL would compare as numbers, where most texts equal 0.
-        if isinstance(field, _Found[column, str]):
-            _check_not_number(value, "'" + column + "' of '" + M.__name__ + "' is text, so where() needs a str")
-        elif isinstance(field, _Found[column, bytes]):
-            _check_not_number(value, "'" + column + "' of '" + M.__name__ + "' is bytes, so where() needs bytes or a str")
+        _field(M, column)
+        _check_where_value(M, column, value)
         # `=` never matches NULL, and an Optional or a Param may hold None at run time.
         nullable = isinstance(value, Optional) or isinstance(value, NoneType) or isinstance(value, Param)
         args = (*self._args, value)

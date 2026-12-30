@@ -112,11 +112,16 @@ def test_cpython_guard():
 
 MODELS = """
 from xito.loop import IOLoop
-from xitosql import BelongsTo, Field, HasMany, Model
+from xitosql import BelongsTo, Field, HasMany, Model, Param, Params
 
 class Post(Model):
     id: int
     user_id: int
+
+class Audit(Model):
+    id: int
+    user_id: int
+    delete: bool
 
 class Tag(Model):
     code: str = Field(primary_key=True)
@@ -154,6 +159,19 @@ MODEL_MISTAKES = [
     ("", "await User.query().where('photo', 0.5).get()", "'photo' of 'User' is bytes, so where() needs bytes or a str"),
     ("", "await User.query().where('photo', False).update(name='x')",
      "'photo' of 'User' is bytes, so where() needs bytes or a str"),
+    ("", "await User.query().where('name', Params('x')).get()", "where() takes one value of type str, bytes, int, float, bool, Param or None"),
+    ("", "await User.query().where('photo', Params(Param(0))).delete()", "where() takes one value of type"),
+    ("", "values: Params | None = Params(0); await User.query().where('id', values).get()", "where() takes one value of type"),
+    ("", "await User.query().where('id', (1,)).get()", "where() takes one value of type"),
+    ("", "await User.query().where('id', i32(1)).get()", "where() takes one value of type"),
+    ("", "ids: list[int] | None = [1]; await User.query().where('id', ids).get()", "where() takes one value"),
+    ("", "ids: int | list[int] = 1; await User.query().where('id', ids).get()", "where() takes one value"),
+    ("", "value: int | str = 'x'; await User.query().where('photo', value).get()",
+     "'photo' of 'User' is bytes, so where() needs bytes or a str"),
+    ("", "value: int | None = 0; await User.query().where('name', value).get()",
+     "'name' of 'User' is text, so where() needs a str"),
+    ("audits: list[Audit] | None = HasMany(model=Audit, foreign_key='user_id', local_key='id')",
+     "await User.query().get()", "'Audit' cannot have a field named 'delete', a method of Model"),
     ("update: bool", "await User.query().get()", "'User' cannot have a field named 'update', a method of Model"),
     ("delete: bool = False", "await User.query().create()", "'User' cannot have a field named 'delete', a method of Model"),
     ("", "await User.query().order_by('nam').get()", "'User' has no field 'nam'"),
