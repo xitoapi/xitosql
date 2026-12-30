@@ -1,12 +1,12 @@
 import asyncio
 from asyncio import Future
 from collections import deque
-from typing import Optional
+from typing import List, Optional
 
 from .connection import Connection, Driver, Reply
-from .errors import ConnectionLost, MySQLError, MySQLTimeout
+from .errors import LostConnectionException, QueryException, QueryTimeoutException
 from .mysql import MySQL
-from .sql import is_read, to_params
+from .sql import Param, is_read, to_params
 from .url import DEFAULT_DIALECT, DatabaseConfig, resolve_dialect, resolve_url
 
 _RECONNECT_DELAY = 0.05
@@ -211,10 +211,10 @@ class Database:
         params = to_params(*args)
         give_up = 0.0
         while True:
-            conn = await self._acquire()
+            conn = await self._acquire(sql, params)
             try:
                 return await conn.query(sql, params, self.query_timeout)
-            except ConnectionLost:
+            except LostConnectionException:
                 give_up = give_up or self._now() + self.connect_timeout
                 if not safe or self._now() >= give_up:
                     raise
@@ -225,13 +225,13 @@ class Database:
     async def _begin(self):
         give_up = 0.0
         while True:
-            conn = await self._acquire()
+            conn = await self._acquire("", [])
             started = False
             try:
                 await conn.begin(self.query_timeout)
                 started = True
                 return conn
-            except ConnectionLost:
+            except LostConnectionException:
                 give_up = give_up or self._now() + self.connect_timeout
                 if self._now() >= give_up:
                     raise
@@ -240,9 +240,16 @@ class Database:
                     self._release(conn)
             await asyncio.sleep(_RECONNECT_DELAY)
 
-    async def _acquire(self):
+    async def _acquire(self, sql: str, params: List[Param]):
+        try:
+            return await self._take()
+        except QueryException as error:
+            error._add_statement(self.dialect, sql, params)
+            raise
+
+    async def _take(self):
         if self._closed:
-            raise MySQLError("the database is closed")
+            raise QueryException("the database is closed")
         deadline = self._now() + self.connect_timeout
         if self._free > 0:
             self._free -= 1
@@ -270,7 +277,7 @@ class Database:
             if not resumed and waiter.done() and not waiter.cancelled() and waiter.result():
                 self._free_slot()
         if not granted:
-            raise MySQLTimeout(f"no free connection within {self.connect_timeout} seconds")
+            raise QueryTimeoutException(f"no free connection within {self.connect_timeout} seconds")
 
     def _set_timer(self):
         # One timer for all waiters. Codon keeps a cancelled timer until its time
@@ -308,7 +315,7 @@ class Database:
         while True:
             try:
                 return await self._open_connection(max(deadline - self._now(), _RECONNECT_DELAY))
-            except ConnectionLost:
+            except LostConnectionException:
                 if self._now() + _RECONNECT_DELAY >= deadline:
                     raise
             await asyncio.sleep(_RECONNECT_DELAY)
@@ -356,7 +363,7 @@ class Transaction:
         try:
             if conn.ready and not self._finished:
                 await conn.rollback(self._db.query_timeout)
-        except MySQLError:
+        except QueryException:
             # The next user of the connection would continue this transaction.
             conn.close()
         finally:
@@ -377,13 +384,13 @@ class Transaction:
         await self._end(False)
 
     async def _end(self, commit: bool):
-        conn = self._connection()
+        conn = self._connection("COMMIT" if commit else "ROLLBACK", [])
         try:
             if commit:
                 await conn.commit(self._db.query_timeout)
             else:
                 await conn.rollback(self._db.query_timeout)
-        except MySQLError:
+        except QueryException:
             # MySQL also ends the transaction on most errors of a COMMIT.
             self._open = False
             raise
@@ -391,20 +398,23 @@ class Transaction:
         self._finished = True
 
     async def _run(self, sql: str, *args):
-        conn = self._connection()
+        params = to_params(*args)
+        conn = self._connection(sql, params)
         try:
-            return await conn.query(sql, to_params(*args), self._db.query_timeout)
-        except MySQLError as error:
+            return await conn.query(sql, params, self._db.query_timeout)
+        except QueryException as error:
             self._check_ended(conn, error)
             raise
 
-    def _connection(self) -> Connection:
+    def _connection(self, sql: str, params: List[Param]) -> Connection:
         conn = self._conn
         if conn is None or not self._open:
-            raise MySQLError("the transaction is not open")
+            error = QueryException("the transaction is not open")
+            error._add_statement(self._db.dialect, sql, params)
+            raise error
         return conn
 
-    def _check_ended(self, conn: Connection, error: MySQLError):
+    def _check_ended(self, conn: Connection, error: QueryException):
         # Anything sent after this would be saved at once, outside it.
         if conn.transaction_ended(error) or not conn.ready:
             self._open = False

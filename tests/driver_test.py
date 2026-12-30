@@ -2,9 +2,10 @@
 depend on MySQL's syntax, errors or generated keys."""
 from typing import List, Optional
 from xito.loop import IOLoop
-from xitosql import ConnectionLost, Database, Field, Model, MySQLError, Param
+from xitosql import (ConnectionLost, Database, DeadlockException, Field, LostConnectionException, Model, MySQLError,
+                     MySQLTimeout, Param, QueryException, QueryTimeoutException, UniqueConstraintViolationException)
 from xitosql.connection import Connection, Driver, Reply
-from xitosql.mysql import MySQL, MySQLConnection
+from xitosql.mysql import MySQL, MySQLConnection, _error
 from xitosql.url import DatabaseConfig
 
 class Note(Model):
@@ -107,6 +108,47 @@ def test_mysql_transaction_ended():
         assert conn.transaction_ended(MySQLError("lock", code))
     for code in (1062, 3572):
         assert not conn.transaction_ended(MySQLError("statement only", code))
+
+def caught_as_old_name(error: QueryException) -> bool:
+    try:
+        raise error
+    except MySQLTimeout:
+        return isinstance(error, QueryTimeoutException)
+    except ConnectionLost:
+        return isinstance(error, LostConnectionException)
+    except MySQLError:
+        return True
+
+def test_old_names():
+    assert caught_as_old_name(QueryException("x"))
+    assert caught_as_old_name(UniqueConstraintViolationException("x"))
+    assert caught_as_old_name(DeadlockException("x"))
+    assert caught_as_old_name(LostConnectionException("x"))
+    assert caught_as_old_name(QueryTimeoutException("x"))
+    try:
+        raise MySQLError("text", 7)
+    except QueryException as e:
+        assert str(e) == "text" and e.code == 7 and e.database_message == "text"
+        assert e.dialect == "" and e.sql == "" and len(e.values) == 0
+    assert MySQLError("text").code == 0 and MySQLTimeout("text").code == 0 and ConnectionLost("text").code == 0
+
+def test_values_can_be_read():
+    items = [1, 2]
+    error = QueryException("failed", 1)
+    error._add_statement("mysql", "SELECT ?", [Param("it's"), Param(5), Param(None), Param(True), Param(items), Param(b"x")])
+    assert repr(error.values) == '["it\'s", 5, None, True, [1, 2], b\'x\']', repr(error.values)
+
+def test_mysql_error_classes():
+    def is_plain(error: QueryException) -> bool:
+        return not (isinstance(error, UniqueConstraintViolationException) or isinstance(error, DeadlockException)
+                    or isinstance(error, LostConnectionException) or isinstance(error, QueryTimeoutException))
+    assert isinstance(_error("x", 1062), UniqueConstraintViolationException)
+    assert isinstance(_error("x", 1213), DeadlockException)
+    for code in (2006, 2013, 1053, 4031):
+        assert isinstance(_error("x", code), LostConnectionException)
+    # A foreign key, a missing column value, MySQL's own time limits, syntax.
+    for code in (1452, 1048, 1205, 3024, 1064):
+        assert is_plain(_error("x", code)), str(code)
 
 def test_mysql_created_key():
     driver = MySQL()
@@ -229,6 +271,9 @@ async def main():
 
 test_mysql_sql()
 test_mysql_transaction_ended()
+test_old_names()
+test_values_can_be_read()
+test_mysql_error_classes()
 test_mysql_created_key()
 IOLoop().run(main())
 print("driver_test ok")

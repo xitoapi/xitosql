@@ -67,6 +67,22 @@ class Param:
         else:
             raise TypeError("cannot use this type in a query")
 
+    def __repr__(self) -> str:
+        kind = self._kind
+        if kind == _KIND_BOOL:
+            return repr(self._bool)
+        elif kind == _KIND_INT:
+            return repr(self._int)
+        elif kind == _KIND_FLOAT:
+            return repr(self._float)
+        elif kind == _KIND_STR:
+            return repr(self._str)
+        elif kind == _KIND_BYTES:
+            return repr(self._bytes)
+        elif kind == _KIND_LIST:
+            return repr(self._items.__val__())
+        return "None"
+
 class Params:
     _items: List[Param]
 
