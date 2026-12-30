@@ -1,5 +1,6 @@
 import asyncio
 import os
+from typing import Optional
 from xito.loop import IOLoop
 from xitosql import BelongsTo, Database, Field, HasMany, Model, MySQLError, Param, QueryException, UniqueConstraintViolationException
 
@@ -79,6 +80,35 @@ def test_where_rejects_a_list_in_a_param():
         assert False
     except TypeError as e:
         assert "where() takes one value" in str(e)
+    ids: Param | None = Param([1, 2])
+    try:
+        User.query().where("id", ids)
+        assert False
+    except TypeError as e:
+        assert "where() takes one value" in str(e)
+
+def refuses(column: Literal[str], value) -> bool:
+    try:
+        ReviewLog.query().where(column, value)
+        return False
+    except TypeError as e:
+        return "so where() needs" in str(e)
+
+def test_where_checks_a_param_in_an_optional():
+    for value in (0, 0.0, False):
+        param: Param | None = Param(value)
+        nested: Optional[Optional[Param]] = Optional[Optional[Param]](param)
+        assert refuses("data", param) and refuses("status", param)
+        assert refuses("data", nested) and refuses("status", nested)
+        assert not refuses("score", param)
+    for param in [Optional[Param](Param("x")), Optional[Param](Param(b"x")), Optional[Param](Param(None)), Optional[Param]()]:
+        assert not refuses("data", param) and not refuses("status", param)
+
+def test_where_takes_a_union():
+    text: str | bytes = "x"
+    number: int | float = 1
+    assert ReviewLog.query().where("data", text)._select() == ReviewLog.query().where("data", "x")._select()
+    assert ReviewLog.query().where("score", number)._select() == ReviewLog.query().where("score", 1)._select()
 
 def test_where_leaves_the_original_query():
     base = User.query()
@@ -474,6 +504,8 @@ async def test_numbers_do_not_match_text(db):
     assert await User.query().where("name", Param("0")).where("id", Param(1)).delete() == 1
     await ReviewLog.query().update_all(data=b"x")
     assert await ReviewLog.query().where("data", b"y").delete() == 0
+    param: Param | None = Param(b"y")
+    assert await ReviewLog.query().where("data", param).delete() == 0
     assert await ReviewLog.query().where("data", Param(b"x")).count() == await ReviewLog.query().where("data", "x").count()
 
 async def rename(id: int, name: str):
@@ -539,6 +571,8 @@ test_table_names()
 test_where_sql()
 test_where_param_sql()
 test_where_rejects_a_list_in_a_param()
+test_where_checks_a_param_in_an_optional()
+test_where_takes_a_union()
 test_where_leaves_the_original_query()
 test_order_and_limit_sql()
 test_order_and_limit_keep_the_type_and_the_original_query()
