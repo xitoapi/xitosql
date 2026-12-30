@@ -82,10 +82,10 @@ class Model:
         """Changes the given fields, in the database and on this instance. Returns 1,
         or 0 without changing the instance if its row is gone."""
         T = type(self)
-        key = _primary_key(T)
         columns: list[str] = []
         args = _update_values(T, values, columns)
-        matched = await _update(T, columns, _key_condition(T), *args, getattr(self, key.NAME))
+        row = _row_of(self)
+        matched = await _update(row.table, columns, row.where(), *args, row.key_value)
         if matched:
             for name, _ in static.vars(self):
                 if name in values:
@@ -94,8 +94,46 @@ class Model:
 
     async def delete(self):
         """Deletes the row. Returns 1, or 0 if it was gone. The instance keeps its values."""
-        T = type(self)
-        return await _delete(T, _key_condition(T), getattr(self, _primary_key(T).NAME))
+        row = _row_of(self)
+        return await _delete(row.table, row.where(), row.key_value)
+
+class _StoredRow:
+    """The row of an instance."""
+    table: str
+    key: str
+    key_value: Param
+
+    def __init__(self, table: str, key: str, key_value: Param):
+        self.table = table
+        self.key = key
+        self.key_value = key_value
+
+    def where(self) -> str:
+        return f" WHERE {_driver().quote(self.key)} = ?"
+
+class _RowOf:
+    T: type
+
+    @staticmethod
+    def find(instance: Ptr[byte]) -> _StoredRow:
+        key = _primary_key(T)
+        return _StoredRow(_table(T), key.NAME, Param(getattr(type._force_cast(instance, T), key.NAME)))
+
+# How to find the row of an instance, by the id of its model. In a variable of a parent
+# type the compiler only knows the parent, so its real model is looked up here. A list of
+# the child models from the compiler would miss those that are defined later.
+_stored_rows: dict[int, Function[[Ptr[byte]], _StoredRow]] = {}
+
+def _row_of(instance) -> _StoredRow:
+    T = type(instance)
+    data = type._force_cast(instance, Ptr[byte])
+    model = RTTIType._typeinfo(instance)
+    if model.id == T.__id__:
+        return _RowOf[T].find(data)
+    if model.id not in _stored_rows:
+        raise TypeError(f"cannot find the row of this '{model.nice_name}' in a variable of type '{T.__name__}', "
+                        "because the database never returned one")
+    return _stored_rows[model.id](data)
 
 def _db() -> Database:
     if _database is None:
@@ -121,11 +159,30 @@ def _table(T: type) -> str:
     return out + ("es" if out.endswith(("s", "x", "z", "ch", "sh")) else "s")
 
 def _default(T: type, i: Literal[int]):
-    # The first parameter of __init__ is self.
-    if static.function.has_default(T.__init__, i + 1):
-        return static.function.get_default(T.__init__, i + 1)
+    if isinstance(_declared_default(T, _attribute(T, i).NAME), NoneType):
+        compile_error("'" + T.__name__ + "' and its parents cannot have their own __init__, "
+                      + "which hides the defaults of the fields")
     else:
-        return Field()
+        return _declared_default(T, _attribute(T, i).NAME)
+
+def _declared_default(T: type, name: Literal[str]):
+    # The __init__ of a model only takes the fields that its own class declares, which
+    # come first in static.vars. So an inherited field is found in a parent.
+    for C in T.__mro__:
+        for i, key, _ in static.vars(C.T.__new__(), with_index=True):
+            if key == name:
+                if _takes_field(C.T.__init__, i + 1):
+                    if static.function.has_default(C.T.__init__, i + 1):
+                        return static.function.get_default(C.T.__init__, i + 1)
+                    else:
+                        return Field()
+
+def _takes_field(init, i: Literal[int]) -> Literal[bool]:
+    # Past the fields, a generated __init__ has *_args and **_kwargs.
+    if i < static.len(static.function.args(init)):
+        return static.function.arg_kind(init, i) == "positional_or_keyword"
+    else:
+        return False
 
 class _Found:
     """A declared field and the type of its values, without `| None`."""
@@ -162,6 +219,12 @@ def _find_primary_key(T: type):
     for i, key, value in static.vars(T.__new__(), with_index=True):
         if isinstance(_default(T, i), _Field):
             if _default(T, i).PRIMARY:
+                for j, other, _ in static.vars(T.__new__(), with_index=True):
+                    if j > i:
+                        if isinstance(_default(T, j), _Field):
+                            if _default(T, j).PRIMARY:
+                                compile_error("'" + T.__name__ + "' has two primary keys, '" + key + "' and '" + other
+                                              + "', but can have only one")
                 return _found(key, value)
 
 def _field(T: type, name: Literal[str]):
@@ -233,6 +296,8 @@ def _read(row: Row, name: str, T: type) -> T:
         compile_error("a model field must be int, float, bool, str or bytes, optionally with '| None'")
 
 async def _fetch(T: type, sql: str, *args):
+    if T.__id__ not in _stored_rows:
+        _stored_rows[T.__id__] = _RowOf[T].find
     models: list[T] = []
     for row in await _db().fetch(sql, *args):
         model = T.__new__()
@@ -369,17 +434,14 @@ def _as_field(value, V: type):
     else:
         return value
 
-def _key_condition(T: type) -> str:
-    return f" WHERE {_driver().quote(_primary_key(T).NAME)} = ?"
-
-async def _update(T: type, columns: list[str], where: str, *args):
+async def _update(table: str, columns: list[str], where: str, *args):
     driver = _driver()
     changes = ", ".join([f"{driver.quote(column)} = ?" for column in columns])
-    reply = await _db()._run(f"UPDATE {driver.quote(_table(T))} SET {changes}{where}", *args)
+    reply = await _db()._run(f"UPDATE {driver.quote(table)} SET {changes}{where}", *args)
     return reply.matched_rows
 
-async def _delete(T: type, where: str, *args):
-    reply = await _db()._run(f"DELETE FROM {_driver().quote(_table(T))}{where}", *args)
+async def _delete(table: str, where: str, *args):
+    reply = await _db()._run(f"DELETE FROM {_driver().quote(table)}{where}", *args)
     return reply.matched_rows
 
 # The largest that MySQL, SQLite and PostgreSQL all accept.
@@ -549,19 +611,19 @@ class Query:
         if static.len(self._args) == 0:
             compile_error("delete() needs where(); use delete_all() to delete every row")
         self._check_only_where("delete")
-        return await _delete(M, self._where(), *self._args)
+        return await _delete(_table(M), self._where(), *self._args)
 
     async def delete_all(self):
         """Deletes every row of the table, and returns how many."""
         if static.len(self._args) != 0:
             compile_error("delete_all() cannot follow where(); use delete()")
         self._check_only_where("delete_all")
-        return await _delete(M, "")
+        return await _delete(_table(M), "")
 
     async def _change(self, **values):
         columns: list[str] = []
         args = _update_values(M, values, columns)
-        return await _update(M, columns, self._where(), *args, *self._args)
+        return await _update(_table(M), columns, self._where(), *args, *self._args)
 
     def _check_only_where(self, method: str):
         # Ignoring a limit would change more rows than the query describes, and
