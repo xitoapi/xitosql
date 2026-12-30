@@ -52,6 +52,37 @@ class Book(Model):
     author_id: int
     title: str
 
+class Owner(Model):
+    id: int
+    name: str
+
+class Animal(Model):
+    id: int
+    name: str
+    weight: float = 1.5
+    owner_id: int | None
+
+    owner: Owner | None = BelongsTo(model=Owner, local_key="owner_id", foreign_key="id")
+
+    async def rename(self, name: str):
+        return await self.update(name=name)
+
+class Dog(Animal):
+    breed: str = "mutt"
+
+class Puppy(Dog):
+    __table__ = "young_dogs"
+    age: int | None
+
+class Chipped(Animal):
+    chip: str = Field(primary_key=True)
+
+class Tagged(Model):
+    tag: str | None
+
+class TaggedAnimal(Tagged, Animal):
+    note: str | None
+
 class Category(Model):
     id: int
 
@@ -508,6 +539,98 @@ async def test_numbers_do_not_match_text(db):
     assert await ReviewLog.query().where("data", param).delete() == 0
     assert await ReviewLog.query().where("data", Param(b"x")).count() == await ReviewLog.query().where("data", "x").count()
 
+async def delete_animal(animal: Animal):
+    return await animal.delete()
+
+async def update_animal(animal: Animal, name: str):
+    return await animal.update(name=name, weight=2)
+
+async def animal_names(db, table: str):
+    return ",".join([row.get_str(0) for row in await db.fetch(f"SELECT name FROM {table} ORDER BY id")])
+
+async def seed_animals(db):
+    for table, columns in [("animals", "id INT PRIMARY KEY"), ("dogs", "id INT PRIMARY KEY, breed VARCHAR(20) NOT NULL DEFAULT 'pug'"),
+                           ("young_dogs", "id INT PRIMARY KEY, breed VARCHAR(20) NOT NULL DEFAULT 'pug', age INT"),
+                           ("chippeds", "id INT, chip VARCHAR(20) PRIMARY KEY"),
+                           ("tagged_animals", "id INT PRIMARY KEY, tag VARCHAR(20), note VARCHAR(20)"),
+                           ("cats", "id INT PRIMARY KEY")]:
+        await db.execute(f"DROP TABLE IF EXISTS {table}")
+        await db.execute(f"CREATE TABLE {table} ({columns}, name VARCHAR(20), weight DOUBLE, owner_id INT)")
+        for id in (1, 2):
+            key = f", chip = 'c{id}'" if table == "chippeds" else ""
+            await db.execute(f"INSERT INTO {table} SET id = {id}, name = 'x{id}', weight = 1, owner_id = 1{key}")
+    await db.execute("DROP TABLE IF EXISTS owners")
+    await db.execute("CREATE TABLE owners (id INT PRIMARY KEY, name VARCHAR(20))")
+    await db.execute("INSERT INTO owners VALUES (1, 'Ann')")
+
+async def check_changes_its_own_row(db, T: type, table: str):
+    await seed_animals(db)
+    model = (await T.query().where("id", 1).first()).__val__()
+    assert await update_animal(model, "new") == 1
+    assert model.name == "new" and model.weight == 2.0
+    assert await animal_names(db, table) == "new,x2", table
+    held: Animal = model
+    assert await held.rename("newer") == 1
+    assert await animal_names(db, table) == "newer,x2", table
+    animals = list[Animal]()
+    animals.append(model)
+    assert await animals[0].delete() == 1
+    assert await animals[0].delete() == 0 and await update_animal(model, "gone") == 0
+    assert model.name == "newer"
+    assert await animal_names(db, table) == "x2", table
+    for other in ("animals", "dogs", "young_dogs", "chippeds", "tagged_animals"):
+        if other != table:
+            assert await animal_names(db, other) == "x1,x2", f"{table} changed {other}"
+
+async def test_a_model_held_as_its_parent(db):
+    await check_changes_its_own_row(db, Animal, "animals")
+    await check_changes_its_own_row(db, Dog, "dogs")
+    await check_changes_its_own_row(db, Puppy, "young_dogs")
+    await check_changes_its_own_row(db, Chipped, "chippeds")
+    await check_changes_its_own_row(db, TaggedAnimal, "tagged_animals")
+
+class Pet(Model):
+    code: str = Field(primary_key=True)
+    id: int
+
+class Hamster(Pet):
+    wheel: str | None
+
+async def delete_pet(pet: Pet):
+    return await pet.delete()
+
+async def test_inherited_models(db):
+    await seed_animals(db)
+    dog = await Dog.query().create(id=3, name="Rex", owner_id=1)
+    assert dog.breed == "mutt" and dog.weight == 1.5
+    puppy = await Puppy.query().create(id=3, name="Pup", age=1)
+    assert puppy.breed == "mutt" and puppy.age == 1 and await Puppy.query().count() == 3 and await Dog.query().count() == 3
+    held: Animal = dog
+    loaded = await held.with_(Animal.owner).get()
+    assert loaded.owner.name == "Ann" and dog.owner.name == "Ann"
+    assert (await Dog.query().where("id", 3).with_(Dog.owner).first()).owner.name == "Ann"
+    assert await dog.update(breed="pug") == 1
+    assert (await Dog.query().where("id", 3).first()).breed == "pug"
+
+async def test_a_model_that_was_never_loaded():
+    hamster = Hamster(code="a", id=1, wheel=None)
+    try:
+        await delete_pet(hamster)
+        assert False
+    except TypeError as e:
+        assert "'Hamster'" in str(e) and "'Pet'" in str(e), str(e)
+
+# Defined after the functions above were compiled for Animal.
+class Cat(Animal):
+    lives: int | None
+
+async def test_a_model_defined_later(db):
+    await seed_animals(db)
+    await db.execute("ALTER TABLE cats ADD lives INT")
+    cat = (await Cat.query().where("id", 1).first()).__val__()
+    assert await update_animal(cat, "Tom") == 1 and await delete_animal(cat) == 1
+    assert await animal_names(db, "cats") == "x2" and await animal_names(db, "animals") == "x1,x2"
+
 async def rename(id: int, name: str):
     user = await User.query().where("id", id).first()
     return await user.update(name=name)
@@ -564,6 +687,10 @@ async def main():
     await test_queries_that_cannot_change_rows(db)
     await test_foreign_keys()
     await test_numbers_do_not_match_text(db)
+    await test_a_model_held_as_its_parent(db)
+    await test_inherited_models(db)
+    await test_a_model_that_was_never_loaded()
+    await test_a_model_defined_later(db)
     await test_concurrent_changes(db)
     db.close()
 
