@@ -3,14 +3,18 @@ from asyncio import Future
 from collections import deque
 from typing import Optional
 
-from .connection import Connection, Reply, connect
+from .connection import Connection, Driver, Reply
 from .errors import ConnectionLost, MySQLError, MySQLTimeout
-from .sql import bind, is_read
-from .url import DatabaseConfig, resolve_url
+from .mysql import MySQL
+from .sql import is_read, to_params
+from .url import DEFAULT_DIALECT, DatabaseConfig, resolve_dialect, resolve_url
 
 _RECONNECT_DELAY = 0.05
-# MySQL ends the whole transaction on a deadlock, and can on a lock timeout.
-_ENDS_TRANSACTION = (1205, 1213)
+
+def driver_for(dialect: str) -> Driver:
+    if dialect == "mysql":
+        return MySQL()
+    raise ValueError(f"unsupported database dialect '{dialect}'")
 
 class Row:
     _reply: Reply
@@ -89,8 +93,8 @@ class Database:
     """A pool of connections, opened when first needed.
 
     `connect_timeout` limits the wait for a connection: for a free one when all
-    are in use, and for MySQL to accept a new one. After a lost connection, reads
-    are tried again for as long.
+    are in use, and for the database to accept a new one. After a lost connection,
+    reads are tried again for as long.
     """
     dialect: str
     host: str
@@ -100,6 +104,8 @@ class Database:
     database: str
     connect_timeout: float
     query_timeout: float
+    _driver: Driver
+    _config: DatabaseConfig
     # Each query or transaction holds one of `pool_size` slots. A slot passes
     # straight to the longest waiter: if it were up for grabs, new requests
     # could keep overtaking a waiting one.
@@ -127,9 +133,10 @@ class Database:
         else:
             if target is not None and host is not None:
                 raise ValueError("cannot pass both a positional host and 'host'")
+            spec, driver = resolve_dialect(DEFAULT_DIALECT)
             resolved_host = host if host is not None else (target if target is not None else "127.0.0.1")
-            resolved_port = 3306 if port is None else port
-            resolved_user = "root" if user is None else user
+            resolved_port = spec.default_port if port is None else port
+            resolved_user = spec.default_user if user is None else user
             resolved_password = "" if password is None else password
             resolved_database = "" if database is None else database
             resolved_pool_size = 10 if pool_size is None else pool_size
@@ -138,8 +145,8 @@ class Database:
             if resolved_pool_size < 1:
                 raise ValueError("pool_size must be at least 1")
             config = DatabaseConfig(
-                dialect="mysql",
-                driver="libmysqlclient",
+                dialect=spec.name,
+                driver=driver,
                 host=resolved_host,
                 port=resolved_port,
                 user=resolved_user,
@@ -150,6 +157,8 @@ class Database:
                 query_timeout=resolved_query_timeout,
             )
         self.dialect = config.dialect
+        self._driver = driver_for(config.dialect)
+        self._config = config
         self.host = config.host
         self.port = config.port
         self.user = config.user
@@ -199,11 +208,12 @@ class Database:
         # A lost connection does not tell whether the statement ran, so only
         # reads can safely run again.
         safe = is_read(sql)
+        params = to_params(*args)
         give_up = 0.0
         while True:
             conn = await self._acquire()
             try:
-                return await conn.query(bind(sql, conn.backslash_escapes(), *args), self.query_timeout)
+                return await conn.query(sql, params, self.query_timeout)
             except ConnectionLost:
                 give_up = give_up or self._now() + self.connect_timeout
                 if not safe or self._now() >= give_up:
@@ -218,7 +228,7 @@ class Database:
             conn = await self._acquire()
             started = False
             try:
-                await conn.query("START TRANSACTION", self.query_timeout)
+                await conn.begin(self.query_timeout)
                 started = True
                 return conn
             except ConnectionLost:
@@ -290,8 +300,8 @@ class Database:
     async def _connection(self, deadline: float):
         while self._idle:
             conn = self._idle.pop()
-            # MySQL closes connections when it restarts or they are idle too
-            # long. Nothing was sent on them yet, so any statement can move on.
+            # The database closes connections when it restarts or they are idle
+            # too long. Nothing was sent on them yet, so any statement can move on.
             if conn.usable():
                 return conn
             conn.close()
@@ -304,9 +314,11 @@ class Database:
             await asyncio.sleep(_RECONNECT_DELAY)
 
     async def _open_connection(self, timeout: float):
-        if self.dialect == "mysql":
-            return await connect(self.host, self.port, self.user, self.password, self.database, timeout)
-        raise ValueError(f"unsupported database dialect '{self.dialect}'")
+        # The public fields may have changed since, for example to a new password.
+        config = DatabaseConfig(self.dialect, self._config.driver, self.host, self.port, self.user,
+                                self.password, self.database, self._config.pool_size,
+                                self.connect_timeout, self.query_timeout)
+        return await self._driver.connect(config, timeout)
 
     def _release(self, conn: Connection):
         if conn.ready and not self._closed:
@@ -337,7 +349,7 @@ class Transaction:
         self._conn = None
         try:
             if conn.ready and self._open:
-                await conn.query("ROLLBACK", self._db.query_timeout)
+                await conn.rollback(self._db.query_timeout)
         except MySQLError:
             pass
         finally:
@@ -352,23 +364,38 @@ class Transaction:
         return Result(reply.affected_rows, reply.last_insert_id)
 
     async def commit(self):
-        await self._end("COMMIT")
+        await self._end(True)
 
     async def rollback(self):
-        await self._end("ROLLBACK")
+        await self._end(False)
 
-    async def _end(self, sql: str):
-        await self._run(sql)
+    async def _end(self, commit: bool):
+        conn = self._connection()
+        try:
+            if commit:
+                await conn.commit(self._db.query_timeout)
+            else:
+                await conn.rollback(self._db.query_timeout)
+        except MySQLError as error:
+            self._check_ended(conn, error)
+            raise
         self._open = False
 
     async def _run(self, sql: str, *args):
+        conn = self._connection()
+        try:
+            return await conn.query(sql, to_params(*args), self._db.query_timeout)
+        except MySQLError as error:
+            self._check_ended(conn, error)
+            raise
+
+    def _connection(self) -> Connection:
         conn = self._conn
         if conn is None or not self._open:
             raise MySQLError("the transaction is not open")
-        try:
-            return await conn.query(bind(sql, conn.backslash_escapes(), *args), self._db.query_timeout)
-        except MySQLError as error:
-            # Anything sent after this would be saved at once, outside it.
-            if error.code in _ENDS_TRANSACTION or not conn.ready:
-                self._open = False
-            raise
+        return conn
+
+    def _check_ended(self, conn: Connection, error: MySQLError):
+        # Anything sent after this would be saved at once, outside it.
+        if conn.transaction_ended(error) or not conn.ready:
+            self._open = False

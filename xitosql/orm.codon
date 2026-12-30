@@ -3,8 +3,10 @@ the app is compiled, so a wrong name is a compile error."""
 import internal.static as static
 from typing import Optional
 
-from .database import Database, Row
+from .connection import Driver
+from .database import Database, Row, driver_for
 from .sql import Param, _KIND_LIST
+from .url import DEFAULT_DIALECT
 
 _database: Optional[Database] = None
 
@@ -80,6 +82,11 @@ def _db() -> Database:
     if _database is None:
         raise RuntimeError("models have no database; call Model.use(db) first")
     return _database
+
+def _driver() -> Driver:
+    if _database is None:
+        return driver_for(DEFAULT_DIALECT)
+    return _database._driver
 
 def _table(T: type) -> str:
     if hasattr(T, "__table__"):
@@ -175,11 +182,12 @@ def _relation_names(T: type, *relations) -> list[str]:
     return names
 
 def _select(T: type) -> str:
+    driver = _driver()
     columns: list[str] = []
     for i, name, _ in static.vars(T.__new__(), with_index=True):
         if not _is_relation(T, i):
-            columns.append(f"`{name}`")
-    return f"SELECT {', '.join(columns)} FROM `{_table(T)}`"
+            columns.append(driver.quote(name))
+    return f"SELECT {', '.join(columns)} FROM {driver.quote(_table(T))}"
 
 def _read(row: Row, name: str, T: type) -> T:
     if isinstance(T, Optional):
@@ -218,7 +226,7 @@ async def _load_relation(models, name: Literal[str], relation):
             keys.add(key)
     groups: dict[K, list[relation.M]] = {}
     if keys:
-        sql = f"{_select(relation.M)} WHERE `{relation.FOREIGN}` IN (?)"
+        sql = f"{_select(relation.M)} WHERE {_driver().quote(relation.FOREIGN)} IN (?)"
         for related in await _fetch(relation.M, sql, list(keys)):
             key: Optional[K] = getattr(related, relation.FOREIGN)
             if key is not None:
@@ -270,7 +278,7 @@ def _default_value(default):
         return default.default.__val__()
 
 def _insert_value(T: type, name: Literal[str], given):
-    """The value to insert for a field, or None to leave it to MySQL."""
+    """The value to insert for a field, or None to leave it to the database."""
     if name in given:
         return given[name]
     else:
@@ -295,11 +303,12 @@ class Query:
     the start of several. `A` holds the types of the values, so it changes too."""
     M: type
     A: type
-    _conditions: list[str]
+    # Columns, and whether their value can be NULL.
+    _conditions: list[tuple[str, bool]]
     _args: A
     _relations: list[str]
 
-    def __init__(self, conditions: list[str], args: A, relations: list[str]):
+    def __init__(self, conditions: list[tuple[str, bool]], args: A, relations: list[str]):
         self._conditions = conditions
         self._args = args
         self._relations = relations
@@ -319,9 +328,8 @@ class Query:
                 compile_error("'" + column + "' of '" + M.__name__ + "' is text, so where() needs a str")
         # `=` never matches NULL, and an Optional or a Param may hold None at run time.
         nullable = isinstance(value, Optional) or isinstance(value, NoneType) or isinstance(value, Param)
-        condition = f"`{column}` {'<=>' if nullable else '='} ?"
         args = (*self._args, value)
-        return Query[M, type(args)](self._conditions + [condition], args, self._relations)
+        return Query[M, type(args)](self._conditions + [(column, nullable)], args, self._relations)
 
     def with_(self, *relations):
         """Loads relations too, for example `with_(User.posts)`, with one query each."""
@@ -338,7 +346,7 @@ class Query:
         return found
 
     async def create(self, **values):
-        """Inserts a row and returns it as MySQL stored it."""
+        """Inserts a row and returns it as the database stored it."""
         # Codon does not tell the names of keyword arguments, only whether one is there.
         if static.len(_given_fields(M, values)) != static.len(values.values()):
             compile_error("create() got a value for a name that is not a field of '" + M.__name__ + "'")
@@ -350,20 +358,19 @@ class Query:
                               + M.__name__ + "'")
         columns: list[str] = []
         args = _insert_values(M, values, columns)
-        names = ", ".join([f"`{column}`" for column in columns])
-        marks = ", ".join(["?" for _ in columns])
-        result = await _db().execute(f"INSERT INTO `{_table(M)}` ({names}) VALUES ({marks})", *args)
-        sql = f"{_select(M)} WHERE `{key.NAME}` = ?"
+        db = _db()
+        reply = await db._run(db._driver.insert(_table(M), columns, key.NAME), *args)
         inserted: Optional[key.V] = key_value
         if isinstance(key, _Found[key.NAME, int]):
-            # MySQL generates the key when it is NULL or 0.
-            if not inserted and result.last_insert_id:
-                inserted = result.last_insert_id
+            inserted = db._driver.created_key(reply, inserted)
+        sql = f"{_select(M)} WHERE {db._driver.quote(key.NAME)} = ?"
         return (await _fetch(M, sql, inserted))[0]
 
     def _select(self) -> str:
-        where = f" WHERE {' AND '.join(self._conditions)}" if self._conditions else ""
-        return _select(M) + where
+        driver = _driver()
+        conditions = [driver.null_safe_equal(column) if nullable else f"{driver.quote(column)} = ?"
+                      for column, nullable in self._conditions]
+        return _select(M) + (f" WHERE {' AND '.join(conditions)}" if conditions else "")
 
     async def _get(self, limit: str):
         models = await _fetch(M, self._select() + limit, *self._args)
