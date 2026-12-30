@@ -71,7 +71,7 @@ class Model:
     @staticmethod
     def query(Self: type = Model):
         _check_relations(Self)
-        return Query[Self, type(())]([], (), [])
+        return Query[Self, type(())]([], (), [], [], None, 0)
 
     def with_(self, *relations):
         """Loads relations onto this instance with `await user.with_(User.posts).get()`."""
@@ -298,6 +298,14 @@ def _given_fields(T: type, given, i: Literal[int] = 0):
         else:
             return _given_fields(T, given, i + 1)
 
+# The largest that MySQL, SQLite and PostgreSQL all accept.
+_NO_LIMIT = 9223372036854775807
+
+def _not_negative(method: str, count: int) -> int:
+    if count < 0:
+        raise ValueError(f"{method}() needs a number that is not negative, not {count}")
+    return count
+
 class Query:
     """Reads and creates rows of `M`. Each method returns a new query, so one can be
     the start of several. `A` holds the types of the values, so it changes too."""
@@ -307,11 +315,19 @@ class Query:
     _conditions: list[tuple[str, bool]]
     _args: A
     _relations: list[str]
+    # Columns, and whether they are descending.
+    _order: list[tuple[str, bool]]
+    _limit: Optional[int]
+    _offset: int
 
-    def __init__(self, conditions: list[tuple[str, bool]], args: A, relations: list[str]):
+    def __init__(self, conditions: list[tuple[str, bool]], args: A, relations: list[str],
+                 order: list[tuple[str, bool]], limit: Optional[int], offset: int):
         self._conditions = conditions
         self._args = args
         self._relations = relations
+        self._order = order
+        self._limit = limit
+        self._offset = offset
 
     def where(self, column: Literal[str], value):
         """Keeps rows whose `column` equals `value`; None matches NULL."""
@@ -329,21 +345,54 @@ class Query:
         # `=` never matches NULL, and an Optional or a Param may hold None at run time.
         nullable = isinstance(value, Optional) or isinstance(value, NoneType) or isinstance(value, Param)
         args = (*self._args, value)
-        return Query[M, type(args)](self._conditions + [(column, nullable)], args, self._relations)
+        return Query[M, type(args)](self._conditions + [(column, nullable)], args, self._relations,
+                                    self._order, self._limit, self._offset)
 
     def with_(self, *relations):
         """Loads relations too, for example `with_(User.posts)`, with one query each."""
-        return Query[M, A](self._conditions, self._args, self._relations + _relation_names(M, *relations))
+        query = self._copy()
+        query._relations = self._relations + _relation_names(M, *relations)
+        return query
+
+    def order_by(self, column: Literal[str], direction: Literal[str] = "asc"):
+        """Sorts by `column`, "asc" or "desc". Another call sorts the rows that are
+        equal so far. Without a unique column last, pages can repeat or miss rows."""
+        _field(M, column)
+        if direction != "asc" and direction != "desc":
+            compile_error("order_by() needs 'asc' or 'desc', not '" + direction + "'")
+        query = self._copy()
+        query._order = self._order + [(column, direction == "desc")]
+        return query
+
+    def limit(self, count: int):
+        """Returns at most `count` rows."""
+        query = self._copy()
+        query._limit = _not_negative("limit", count)
+        return query
+
+    def offset(self, count: int):
+        """Skips the first `count` rows."""
+        query = self._copy()
+        query._offset = _not_negative("offset", count)
+        return query
 
     async def get(self):
         """Returns the matching rows as a list of instances."""
-        return await self._get("")
+        models = await _fetch(M, self._select(), *self._args)
+        await _load(M, models, self._relations)
+        return models
 
     async def first(self):
-        """Returns one matching row, or None."""
-        models = await self._get(" LIMIT 1")
+        """Returns the first matching row after the offset, or None."""
+        models = await self.limit(1).get()
         found: Optional[M] = models[0] if models else None
         return found
+
+    async def count(self):
+        """Returns the number of rows that match where(). It ignores limit() and
+        offset(), so the query of one page also gives the total of all pages."""
+        sql = f"SELECT COUNT(*) FROM {_driver().quote(_table(M))}{self._where()}"
+        return (await _db().fetch(sql, *self._args))[0].get_int(0)
 
     async def create(self, **values):
         """Inserts a row and returns it as the database stored it."""
@@ -366,16 +415,31 @@ class Query:
         sql = f"{_select(M)} WHERE {db._driver.quote(key.NAME)} = ?"
         return (await _fetch(M, sql, inserted))[0]
 
-    def _select(self) -> str:
+    def _copy(self):
+        return Query[M, A](self._conditions, self._args, self._relations, self._order, self._limit, self._offset)
+
+    def _where(self) -> str:
         driver = _driver()
         conditions = [driver.null_safe_equal(column) if nullable else f"{driver.quote(column)} = ?"
                       for column, nullable in self._conditions]
-        return _select(M) + (f" WHERE {' AND '.join(conditions)}" if conditions else "")
+        return f" WHERE {' AND '.join(conditions)}" if conditions else ""
 
-    async def _get(self, limit: str):
-        models = await _fetch(M, self._select() + limit, *self._args)
-        await _load(M, models, self._relations)
-        return models
+    def _select(self) -> str:
+        driver = _driver()
+        sql = _select(M) + self._where()
+        if self._order:
+            order = [driver.quote(column) + (" DESC" if descending else " ASC")
+                     for column, descending in self._order]
+            sql += f" ORDER BY {', '.join(order)}"
+        limit = self._limit
+        if limit is not None:
+            sql += f" LIMIT {limit}"
+        elif self._offset > 0:
+            # MySQL and SQLite have no OFFSET without LIMIT.
+            sql += f" LIMIT {_NO_LIMIT}"
+        if self._offset > 0:
+            sql += f" OFFSET {self._offset}"
+        return sql
 
 class _Loader:
     M: type
