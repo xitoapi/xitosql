@@ -4,6 +4,7 @@ import internal.static as static
 from typing import Optional
 
 from .database import Database, Row
+from .sql import Param, _KIND_LIST
 
 _database: Optional[Database] = None
 
@@ -268,6 +269,15 @@ def _default_value(default):
     else:
         return default.default.__val__()
 
+def _insert_value(T: type, name: Literal[str], given):
+    """The value to insert for a field, or None to leave it to MySQL."""
+    if name in given:
+        return given[name]
+    else:
+        for i, key, _ in static.vars(T.__new__(), with_index=True):
+            if key == name:
+                return _default_value(_default(T, i))
+
 def _given_fields(T: type, given, i: Literal[int] = 0):
     if isinstance(_attribute(T, i), NoneType):
         return ()
@@ -296,9 +306,19 @@ class Query:
 
     def where(self, column: Literal[str], value):
         """Keeps rows whose `column` equals `value`; None matches NULL."""
-        _field(M, column)
-        # `=` never matches NULL, and an Optional may hold None at run time.
-        nullable = isinstance(value, Optional) or isinstance(value, NoneType)
+        field = _field(M, column)
+        given = _found(column, value)
+        if isinstance(given.V, list):
+            compile_error("where() takes one value, not a list")
+        if isinstance(value, Param):
+            if value._kind == _KIND_LIST:
+                raise TypeError("where() takes one value, not a list")
+        if isinstance(field, _Found[column, str]):
+            # MySQL would compare as numbers, where most texts equal 0.
+            if isinstance(given.V, int) or isinstance(given.V, float) or isinstance(given.V, bool):
+                compile_error("'" + column + "' of '" + M.__name__ + "' is text, so where() needs a str")
+        # `=` never matches NULL, and an Optional or a Param may hold None at run time.
+        nullable = isinstance(value, Optional) or isinstance(value, NoneType) or isinstance(value, Param)
         condition = f"`{column}` {'<=>' if nullable else '='} ?"
         args = (*self._args, value)
         return Query[M, type(args)](self._conditions + [condition], args, self._relations)
@@ -323,10 +343,9 @@ class Query:
         if static.len(_given_fields(M, values)) != static.len(values.values()):
             compile_error("create() got a value for a name that is not a field of '" + M.__name__ + "'")
         key = _primary_key(M)
-        if not isinstance(key, _Found[key.NAME, int]):
-            if key.NAME in values:
-                pass
-            else:
+        key_value = _insert_value(M, key.NAME, values)
+        if isinstance(key_value, NoneType):
+            if not isinstance(key, _Found[key.NAME, int]):
                 compile_error("create() needs a value for '" + key.NAME + "', the primary key of '"
                               + M.__name__ + "'")
         columns: list[str] = []
@@ -335,12 +354,12 @@ class Query:
         marks = ", ".join(["?" for _ in columns])
         result = await _db().execute(f"INSERT INTO `{_table(M)}` ({names}) VALUES ({marks})", *args)
         sql = f"{_select(M)} WHERE `{key.NAME}` = ?"
-        if key.NAME in values:
-            given: Optional[key.V] = values[key.NAME]
+        inserted: Optional[key.V] = key_value
+        if isinstance(key, _Found[key.NAME, int]):
             # MySQL generates the key when it is NULL or 0.
-            if given is not None and (given or not result.last_insert_id):
-                return (await _fetch(M, sql, given))[0]
-        return (await _fetch(M, sql, result.last_insert_id))[0]
+            if not inserted and result.last_insert_id:
+                inserted = result.last_insert_id
+        return (await _fetch(M, sql, inserted))[0]
 
     def _select(self) -> str:
         where = f" WHERE {' AND '.join(self._conditions)}" if self._conditions else ""

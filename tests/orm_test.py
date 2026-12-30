@@ -1,6 +1,6 @@
 import os
 from xito.loop import IOLoop
-from xitosql import BelongsTo, Database, Field, HasMany, Model, MySQLError
+from xitosql import BelongsTo, Database, Field, HasMany, Model, MySQLError, Param
 
 class Post(Model):
     id: int = Field(primary_key=True)
@@ -28,6 +28,14 @@ class ReviewLog(Model):
     data: bytes | None
     status: str
 
+class Setting(Model):
+    id: int = Field(default=7, primary_key=True)
+    value: str | None
+
+class Locale(Model):
+    code: str = Field(default="", primary_key=True)
+    number: int | None
+
 class Category(Model):
     id: int
 
@@ -47,6 +55,16 @@ def test_where_sql():
     assert query._args == (1, "x' OR 1=1")
     assert User.query().where("name", None)._select() == "SELECT `id`, `name` FROM `users` WHERE `name` <=> ?"
 
+def test_where_param_sql():
+    assert User.query().where("name", Param(None))._select() == User.query().where("name", None)._select()
+
+def test_where_rejects_a_list_in_a_param():
+    try:
+        User.query().where("id", Param([1, 2]))
+        assert False
+    except TypeError as e:
+        assert "where() takes one value" in str(e)
+
 def test_where_leaves_the_original_query():
     base = User.query()
     base.where("id", 1)
@@ -60,12 +78,15 @@ async def test_no_database():
         assert "Model.use" in str(e)
 
 async def create_tables(db):
-    for table in ("users", "posts", "review_logs"):
+    for table in ("users", "posts", "review_logs", "settings", "locales"):
         await db.execute(f"DROP TABLE IF EXISTS {table}")
     await db.execute("CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100))")
     await db.execute("CREATE TABLE posts (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT, title VARCHAR(100))")
     await db.execute("CREATE TABLE review_logs (code VARCHAR(20) PRIMARY KEY, score DOUBLE NOT NULL, "
                      "active BOOL NOT NULL, data BLOB, status VARCHAR(20) NOT NULL DEFAULT 'new')")
+
+    await db.execute("CREATE TABLE settings (id INT PRIMARY KEY, value VARCHAR(20))")
+    await db.execute("CREATE TABLE locales (code VARCHAR(5) PRIMARY KEY, number INT AUTO_INCREMENT UNIQUE)")
 
 async def test_create(db):
     empty = await User.query().create()
@@ -93,6 +114,15 @@ async def test_create_uses_defaults():
     log = await ReviewLog.query().create(code="b", score=2.25, active=False, status="done")
     assert log.score == 2.25 and not log.active and log.data is None and log.status == "done"
 
+async def test_create_reads_back_the_inserted_key():
+    setting = await Setting.query().create(value="q")
+    assert setting.id == 7 and setting.value == "q"
+    zero = await Setting.query().create(id=0, value="z")
+    assert zero.id == 0 and zero.value == "z"
+    assert (await Setting.query().create(id=50)).id == 50
+    locale = await Locale.query().create()
+    assert locale.code == "" and locale.number == 1
+
 async def test_quotes(db):
     for text in ("O'Brien", "\\' OR 1=1 -- ", "\"`?", "'; DROP TABLE users; -- "):
         user = await User.query().create(name=text)
@@ -114,6 +144,8 @@ async def test_get_and_first(db):
     assert (await User.query().where("id", 99).first()) is None
     assert (await User.query().where("id", 1).where("name", "b").first()) is None
     assert [u.id for u in (await User.query().where("name", None).get())] == [2]
+    assert [u.id for u in (await User.query().where("name", Param(None)).get())] == [2]
+    assert [u.id for u in (await User.query().where("name", Param("a")).get())] == [1]
 
 async def test_null_in_a_required_field(db):
     await db.execute("TRUNCATE posts")
@@ -176,6 +208,7 @@ async def main():
     await create_tables(db)
     await test_create(db)
     await test_create_uses_defaults()
+    await test_create_reads_back_the_inserted_key()
     await test_quotes(db)
     await test_get_and_first(db)
     await test_null_in_a_required_field(db)
@@ -186,6 +219,8 @@ async def main():
 
 test_table_names()
 test_where_sql()
+test_where_param_sql()
+test_where_rejects_a_list_in_a_param()
 test_where_leaves_the_original_query()
 IOLoop().run(main())
 print("orm_test ok")

@@ -145,6 +145,8 @@ MODEL_MISTAKES = [
     ("posts: list[Post] | None = HasMany(model=Post, foreign_key='user_id', local_key='name')",
      "await User.query().get()", "must have the same type"),
     ("", "await User.query().where('nam', 'x').get()", "'User' has no field 'nam'"),
+    ("", "await User.query().where('id', [1, 2]).get()", "where() takes one value"),
+    ("", "await User.query().where('name', 0).get()", "'name' of 'User' is text, so where() needs a str"),
     ("", "await User.query().create(nam='x')", "a name that is not a field of 'User'"),
     ("", "await User.query().with_(User.name).get()", "'User' has no relation 'name'"),
     ("", "print((await User.query().create()).nam)", "the model has no field 'nam'"),
