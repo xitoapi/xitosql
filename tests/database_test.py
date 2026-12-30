@@ -144,6 +144,75 @@ async def test_deadlock(db):
     assert (await a) != (await b)
     assert (await number(db, "SELECT COUNT(*) n FROM items")) == 0
 
+async def expect_not_open(statement):
+    try:
+        await statement
+        assert False
+    except MySQLError as e:
+        assert "not open" in str(e)
+
+async def expect_clean_connection(db, observer, m: int):
+    """The only connection of `db` must have undone its transaction, which had
+    updated digit 1 from `m`, and must save what runs on it next."""
+    await observer.execute("DELETE FROM items")
+    await db.execute("INSERT INTO items (name) VALUES (?)", "next")
+    assert (await number(observer, "SELECT COUNT(*) n FROM items")) == 1, "a confirmed write was not saved"
+    async with db.transaction() as tx:
+        await tx.commit()
+    assert (await number(observer, "SELECT m n FROM digits WHERE n = 1")) == m, "an undone write was saved"
+
+async def lock_timeout(db, caught: bool):
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE digits SET m = m + 1 WHERE n = 1")
+        try:
+            await tx.execute("UPDATE digits SET m = m + 1 WHERE n = 2")
+            assert False
+        except MySQLError as e:
+            assert e.code == 1205
+            if not caught:
+                raise
+        await expect_not_open(tx.execute("UPDATE digits SET m = m + 1 WHERE n = 3"))
+        await expect_not_open(tx.commit())
+
+async def test_lock_timeout(observer):
+    db = database(1)
+    await db.execute("SET innodb_lock_wait_timeout = 1")
+    before = await number(observer, "SELECT m n FROM digits WHERE n = 1")
+    for caught in (False, True):
+        async with observer.transaction() as holder:
+            await holder.execute("UPDATE digits SET m = m + 1 WHERE n = 2")
+            try:
+                await lock_timeout(db, caught)
+                assert caught
+            except MySQLError as e:
+                assert e.code == 1205 and not caught
+        await expect_clean_connection(db, observer, before)
+    db.close()
+
+async def update_and_wait(db, in_statement: bool):
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE digits SET m = m + 1 WHERE n = 1")
+        if in_statement:
+            await tx.fetch("SELECT SLEEP(0.5)")
+        else:
+            await asyncio.sleep(0.5)
+        await tx.commit()
+
+async def test_cancelled_transaction(observer):
+    db = database(1)
+    before = await number(observer, "SELECT m n FROM digits WHERE n = 1")
+    for in_statement in (False, True):
+        task = asyncio.create_task(update_and_wait(db, in_statement))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        try:
+            await task
+            assert False
+        except asyncio.CancelledError:
+            pass
+        await expect_clean_connection(db, observer, before)
+    db.close()
+
 async def slow_id(db, order: list[int], i: int):
     n = await number(db, "SELECT CONNECTION_ID() n FROM (SELECT SLEEP(0.02)) t")
     order.append(i)
@@ -661,6 +730,8 @@ async def main():
     await test_errors_keep_the_connection()
     await test_transactions(db)
     await test_deadlock(db)
+    await test_lock_timeout(db)
+    await test_cancelled_transaction(db)
     await test_pool()
     await test_pool_timeout()
     await test_query_timeout()

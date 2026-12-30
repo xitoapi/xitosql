@@ -330,16 +330,22 @@ class Database:
 class Transaction:
     _db: Database
     _conn: Optional[Connection]
+    # Whether more statements may run in it.
     _open: bool
+    # Whether a COMMIT or ROLLBACK succeeded. After an error only that is certain
+    # to leave no transaction on the connection.
+    _finished: bool
 
     def __init__(self, db: Database):
         self._db = db
         self._conn = None
         self._open = False
+        self._finished = False
 
     async def __aenter__(self):
         self._conn = await self._db._begin()
         self._open = True
+        self._finished = False
         return self
 
     async def __aexit__(self, *error):
@@ -348,10 +354,11 @@ class Transaction:
             return
         self._conn = None
         try:
-            if conn.ready and self._open:
+            if conn.ready and not self._finished:
                 await conn.rollback(self._db.query_timeout)
         except MySQLError:
-            pass
+            # The next user of the connection would continue this transaction.
+            conn.close()
         finally:
             self._open = False
             self._db._release(conn)
@@ -380,6 +387,7 @@ class Transaction:
             self._check_ended(conn, error)
             raise
         self._open = False
+        self._finished = True
 
     async def _run(self, sql: str, *args):
         conn = self._connection()

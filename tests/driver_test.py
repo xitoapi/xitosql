@@ -4,7 +4,7 @@ from typing import List, Optional
 from xito.loop import IOLoop
 from xitosql import ConnectionLost, Database, Field, Model, MySQLError, Param
 from xitosql.connection import Connection, Driver, Reply
-from xitosql.mysql import MySQL
+from xitosql.mysql import MySQL, MySQLConnection
 from xitosql.url import DatabaseConfig
 
 class Note(Model):
@@ -14,9 +14,11 @@ class Note(Model):
 class FakeConnection(Connection):
     _log: List[str]
     _losses: List[int]
+    _failing: List[str]
 
-    def __init__(self, log: List[str], losses: List[int]):
+    def __init__(self, log: List[str], losses: List[int], failing: List[str]):
         super().__init__()
+        self._failing = failing
         self._log = log
         self._losses = losses
 
@@ -29,7 +31,7 @@ class FakeConnection(Connection):
             self._losses.pop()
             self.ready = False
             raise ConnectionLost("gone")
-        if sql == "FAIL":
+        if sql in self._failing:
             raise MySQLError("failed", 1)
         reply = Reply()
         if " RETURNING " in sql:
@@ -51,15 +53,18 @@ class FakeDriver(Driver):
     log: List[str]
     # An item for each query that loses its connection.
     losses: List[int]
+    # Statements that fail and leave the connection ready.
+    failing: List[str]
 
     def __init__(self):
         super().__init__()
+        self.failing = ["FAIL"]
         self.log = []
         self.losses = []
 
     async def connect(self, config: DatabaseConfig, timeout: float) -> Coroutine[Connection]:
         self.log.append("connect")
-        conn: Connection = FakeConnection(self.log, self.losses)
+        conn: Connection = FakeConnection(self.log, self.losses, self.failing)
         return conn
 
     def quote(self, name: str) -> str:
@@ -90,6 +95,13 @@ def test_mysql_sql():
     assert driver.null_safe_equal("name") == "`name` <=> ?"
     assert driver.insert("users", ["id", "name"], "id") == "INSERT INTO `users` (`id`, `name`) VALUES (?, ?)"
     assert driver.insert("users", [], "id") == "INSERT INTO `users` () VALUES ()"
+
+def test_mysql_transaction_ended():
+    conn = MySQLConnection(cobj())
+    for code in (1205, 1206, 1213):
+        assert conn.transaction_ended(MySQLError("lock", code))
+    for code in (1062, 3572):
+        assert not conn.transaction_ended(MySQLError("statement only", code))
 
 def test_mysql_created_key():
     driver = MySQL()
@@ -145,15 +157,49 @@ async def test_transaction_ended_by_an_error():
             assert False
         except MySQLError as e:
             assert "not open" in str(e)
-    assert driver.log == ["connect", "BEGIN [0]", "FAIL [0]"]
+    assert driver.log == ["connect", "BEGIN [0]", "FAIL [0]", "ROLLBACK [0]"]
+    db.close()
+
+async def test_finished_transactions_send_nothing_more():
+    db, driver = fake_database()
+    async with db.transaction() as tx:
+        await tx.commit()
+    async with db.transaction() as tx:
+        await tx.rollback()
+    assert driver.log == ["connect", "BEGIN [0]", "COMMIT [0]", "BEGIN [0]", "ROLLBACK [0]"]
+    db.close()
+
+async def test_failed_commit_rolls_back():
+    db, driver = fake_database()
+    driver.failing.append("COMMIT")
+    try:
+        async with db.transaction() as tx:
+            await tx.commit()
+        assert False
+    except MySQLError as e:
+        assert e.code == 1
+    assert driver.log == ["connect", "BEGIN [0]", "COMMIT [0]", "ROLLBACK [0]"]
+    db.close()
+
+async def test_failed_rollback_closes_the_connection():
+    db, driver = fake_database()
+    driver.failing.append("ROLLBACK")
+    async with db.transaction() as tx:
+        await tx.execute("DELETE")
+    await db.execute("DELETE")
+    assert driver.log == ["connect", "BEGIN [0]", "DELETE [0]", "ROLLBACK [0]", "connect", "DELETE [0]"]
     db.close()
 
 async def main():
     await test_models_use_the_driver()
     await test_only_reads_run_again()
     await test_transaction_ended_by_an_error()
+    await test_finished_transactions_send_nothing_more()
+    await test_failed_commit_rolls_back()
+    await test_failed_rollback_closes_the_connection()
 
 test_mysql_sql()
+test_mysql_transaction_ended()
 test_mysql_created_key()
 IOLoop().run(main())
 print("driver_test ok")
