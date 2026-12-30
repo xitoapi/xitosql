@@ -3,7 +3,8 @@ import os
 import time
 from typing import List, Optional
 from xito.loop import IOLoop
-from xitosql import ConnectionLost, Database, MySQLError, MySQLTimeout, Param, Params
+from xitosql import (ConnectionLost, Database, DeadlockException, LostConnectionException, MySQLError, MySQLTimeout,
+                     Param, Params, QueryException, QueryTimeoutException, UniqueConstraintViolationException)
 
 HOST = os.getenv("DB_HOST", default="127.0.0.1")
 
@@ -98,6 +99,55 @@ async def test_errors_keep_the_connection():
     except MySQLError as e:
         assert "closed" in str(e)
 
+async def expect_unique(statement, sql: str):
+    try:
+        await statement
+        assert False
+    except UniqueConstraintViolationException as e:
+        assert e.code == 1062 and e.dialect == "mysql" and e.sql == sql
+        assert e.database_message.startswith("Duplicate entry")
+        assert str(e) == f"{e.database_message} (Connection: mysql, SQL: {sql})"
+
+async def test_unique_constraint(db):
+    await db.execute("DELETE FROM items")
+    await db.execute("INSERT INTO items (id, name) VALUES (?, ?)", 1, "first")
+    insert = "INSERT INTO items (id, name) VALUES (?, ?)"
+    await expect_unique(db.execute(insert, 1, "secret"), insert)
+    async with db.transaction() as tx:
+        await expect_unique(tx.execute(insert, 1, "secret"), insert)
+        # Only the statement failed, so the transaction goes on.
+        await tx.execute(insert, 2, "second")
+        await tx.commit()
+    assert (await number(db, "SELECT COUNT(*) n FROM items")) == 2
+    try:
+        await db.execute(insert, 1, "secret")
+        assert False
+    except QueryException as e:
+        assert isinstance(e, UniqueConstraintViolationException)
+        assert "secret" not in str(e)
+        assert repr(e.values) == "[1, 'secret']", repr(e.values)
+
+async def test_statement_in_errors(db):
+    try:
+        await db.fetch("SELECT * FROM missing WHERE a = ? AND b IN (?)", "secret", ["hidden", "too"])
+        assert False
+    except QueryException as e:
+        assert str(e) == ("Table 'xito_test.missing' doesn't exist "
+                          "(Connection: mysql, SQL: SELECT * FROM missing WHERE a = ? AND b IN (?))"), str(e)
+        assert len(e.values) == 2
+    async with db.transaction() as tx:
+        await tx.commit()
+        try:
+            await tx.commit()
+            assert False
+        except QueryException as e:
+            assert str(e) == "the transaction is not open (Connection: mysql, SQL: COMMIT)"
+        try:
+            await tx.execute("DELETE FROM items WHERE name = ?", "secret")
+            assert False
+        except QueryException as e:
+            assert str(e) == "the transaction is not open (Connection: mysql, SQL: DELETE FROM items WHERE name = ?)"
+
 async def test_transactions(db):
     await db.execute("DELETE FROM items")
     async with db.transaction() as tx:
@@ -126,8 +176,8 @@ async def lock_in_order(db, first: int, second: int):
         await asyncio.sleep(0.1)
         try:
             await tx.execute("UPDATE digits SET m = m + 1 WHERE n = ?", second)
-        except MySQLError as e:
-            assert e.code == 1213
+        except DeadlockException as e:
+            assert e.code == 1213 and e.sql.startswith("UPDATE digits") and repr(e.values) == f"[{second}]"
             try:
                 await tx.execute("INSERT INTO items (name) VALUES (?)", "outside")
                 assert False
@@ -244,8 +294,8 @@ async def test_pool_timeout():
     try:
         await db.fetch("SELECT 1 n")
         assert False
-    except MySQLTimeout as e:
-        assert "no free connection" in str(e)
+    except QueryTimeoutException as e:
+        assert "no free connection" in str(e) and e.sql == "SELECT 1 n"
     assert 0.15 < time.time() - start < 0.35
     await holder
     assert (await number(db, "SELECT 2 n")) == 2
@@ -259,10 +309,10 @@ async def test_query_timeout():
     assert (await number(db, "SELECT 1 n FROM (SELECT SLEEP(0.2)) t")) == 1
     start = time.time()
     try:
-        await db.fetch("SELECT SLEEP(3)")
+        await db.fetch("SELECT SLEEP(?)", 3)
         assert False
-    except MySQLTimeout:
-        pass
+    except QueryTimeoutException as e:
+        assert e.code == 0 and str(e).endswith("(Connection: mysql, SQL: SELECT SLEEP(?))"), str(e)
     assert 0.25 < time.time() - start < 0.6
     assert (await number(db, "SELECT 1 n")) == 1
     db.close()
@@ -283,6 +333,11 @@ async def test_connect_failures():
     except ConnectionLost as e:
         assert e.code == 2003
     assert time.time() - start < 1.2
+    try:
+        async with closed.transaction():
+            assert False
+    except LostConnectionException as e:
+        assert e.code == 2003 and e.sql == "" and str(e).endswith(" (Connection: mysql)"), str(e)
     denied = database(1, password="wrong")
     start = time.time()
     for _ in range(3):
@@ -320,8 +375,8 @@ async def test_lost_connections(db):
     try:
         await victim.execute("INSERT INTO items (name) SELECT 'x' FROM (SELECT SLEEP(0.5)) t")
         assert False
-    except ConnectionLost:
-        pass
+    except LostConnectionException as e:
+        assert e.code == 2013 and e.sql.startswith("INSERT INTO items"), str(e)
     await killer
     # In a transaction: a new connection would not have its earlier statements.
     try:
@@ -729,6 +784,8 @@ async def main():
     await test_results(db)
     await test_large(db)
     await test_errors_keep_the_connection()
+    await test_unique_constraint(db)
+    await test_statement_in_errors(db)
     await test_transactions(db)
     await test_deadlock(db)
     await test_lock_timeout(db)

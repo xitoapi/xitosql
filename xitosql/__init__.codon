@@ -1,5 +1,6 @@
 from .database import Database, Result, Row, Transaction
-from .errors import ConnectionLost, MySQLError, MySQLTimeout
+from .errors import (ConnectionLost, DeadlockException, LostConnectionException, MySQLError, MySQLTimeout,
+                     QueryException, QueryTimeoutException, UniqueConstraintViolationException)
 from .orm import BelongsTo, Field, HasMany, Model
 from .sql import Param, Params
 from .url import DatabaseConfig, DatabaseURL, parse_url

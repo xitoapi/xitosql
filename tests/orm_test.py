@@ -1,6 +1,6 @@
 import os
 from xito.loop import IOLoop
-from xitosql import BelongsTo, Database, Field, HasMany, Model, MySQLError, Param
+from xitosql import BelongsTo, Database, Field, HasMany, Model, MySQLError, Param, UniqueConstraintViolationException
 
 class Post(Model):
     id: int = Field(primary_key=True)
@@ -141,6 +141,11 @@ async def test_create(db):
         assert False
     except MySQLError as e:
         assert e.code == 1062
+    try:
+        await User.query().create(id=10, name="secret")
+        assert False
+    except UniqueConstraintViolationException as e:
+        assert e.sql == "INSERT INTO `users` (`id`, `name`) VALUES (?, ?)" and "secret" not in str(e)
 
 async def test_create_uses_defaults():
     log = await ReviewLog.query().create(code="a", data=b"\x00'\xff")

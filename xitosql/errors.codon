@@ -1,16 +1,59 @@
-class MySQLError(Exception):
-    """An error from MySQL. `code` is its number, or 0 if the driver raised it."""
+"""The exceptions of every database, with the names Laravel gives them. Laravel has
+none for a timeout, so `QueryTimeoutException` is xitosql's own."""
+from typing import List
+
+from .sql import Param
+
+class QueryException(Exception):
+    """A statement failed. `code` is the database's number for the error, or 0 if
+    xitosql raised it. The message shows the statement with its `?`; its values are
+    only in `values`, but the database may quote one in its own message."""
     code: int
+    database_message: str
+    dialect: str
+    # Empty if the error is not from a statement, such as a failed connection for a
+    # transaction.
+    sql: str
+    values: List[Param]
 
     def __init__(self, message: str, code: int = 0):
         super().__init__(message)
         self.code = code
+        self.database_message = message
+        self.dialect = ""
+        self.sql = ""
+        self.values = []
 
-class ConnectionLost(MySQLError):
+    def _add_statement(self, dialect: str, sql: str, values: List[Param]):
+        self.dialect = dialect
+        self.sql = sql
+        self.values = list(values)
+        statement = f", SQL: {sql}" if sql else ""
+        self.message = f"{self.database_message} (Connection: {dialect}{statement})"
+
+class UniqueConstraintViolationException(QueryException):
+    """A row with the same value exists already."""
+    def __init__(self, message: str, code: int = 0):
+        super().__init__(message, code)
+
+class DeadlockException(QueryException):
+    """The database undid this transaction to end a deadlock. It can run again."""
+    def __init__(self, message: str, code: int = 0):
+        super().__init__(message, code)
+
+class LostConnectionException(QueryException):
     """The connection failed or could not be opened."""
     def __init__(self, message: str, code: int = 0):
         super().__init__(message, code)
 
-class MySQLTimeout(MySQLError):
-    def __init__(self, message: str):
-        super().__init__(message, 0)
+class QueryTimeoutException(QueryException):
+    """`connect_timeout` or `query_timeout` passed. A time limit of the database
+    itself, such as MySQL's for locks, is a `QueryException` with its code."""
+    def __init__(self, message: str, code: int = 0):
+        super().__init__(message, code)
+
+# The former names. They must be the same classes: with subclasses,
+# `except MySQLError` would miss the exceptions above.
+MySQLError = QueryException
+ConnectionLost = LostConnectionException
+MySQLTimeout = QueryTimeoutException

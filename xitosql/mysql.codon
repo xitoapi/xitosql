@@ -8,7 +8,8 @@ from typing import List, Optional
 from xito.loop import running_loop
 from xito.sockets import EAGAIN
 from .connection import Connection, Driver, Reply
-from .errors import ConnectionLost, MySQLError, MySQLTimeout
+from .errors import (DeadlockException, LostConnectionException, QueryException, QueryTimeoutException,
+                     UniqueConstraintViolationException)
 from .sql import (Param, _KIND_BOOL, _KIND_BYTES, _KIND_FLOAT, _KIND_INT, _KIND_NULL,
                   _KIND_STR)
 from .url import DatabaseConfig
@@ -96,10 +97,17 @@ def _read(result: cobj, reply: Reply):
 # the server closes one: shutdown, killed session, idle for too long.
 _LOST = (2002, 2003, 2006, 2012, 2013, 2026, 2055, 1053, 3169, 4031)
 
-def _error(message: str, code: int) -> MySQLError:
+_DUPLICATE_KEY = 1062
+_DEADLOCK = 1213
+
+def _error(message: str, code: int) -> QueryException:
     if code in _LOST:
-        return ConnectionLost(message, code)
-    return MySQLError(message, code)
+        return LostConnectionException(message, code)
+    if code == _DUPLICATE_KEY:
+        return UniqueConstraintViolationException(message, code)
+    if code == _DEADLOCK:
+        return DeadlockException(message, code)
+    return QueryException(message, code)
 
 def _literal(param: Param, backslashes: bool) -> str:
     kind = param._kind
@@ -234,63 +242,67 @@ class MySQLConnection(Connection):
             await running_loop().wait_readable(self._fd())
         if self._expired:
             self.close()
-            raise MySQLTimeout(f"no answer within {timeout} seconds")
+            raise QueryTimeoutException(f"no answer within {timeout} seconds")
 
     def _check(self, status: int):
         # The library reports a result that was cut off as complete, without rows,
         # and only the error number tells.
         if status == _FAILED or int(mysql_errno(self._mysql)):
             error = _error(str.from_ptr(mysql_error(self._mysql)), int(mysql_errno(self._mysql)))
-            self.ready = not isinstance(error, ConnectionLost)
+            self.ready = not isinstance(error, LostConnectionException)
             raise error
 
     async def query(self, sql: str, params: List[Param], timeout: float) -> Coroutine[Reply]:
         if not self.ready:
             raise RuntimeError("the connection is in use or lost")
         data = bind(sql, self._backslash_escapes(), params).encode()
-        self.ready = False
-        self._start_timer(timeout)
-        text, size = data._ptr, u64(len(data))
-        poll = len(data) > _FITS_IN_SEND_BUFFER
-        status = int(mysql_real_query_nonblocking(self._mysql, text, size))
-        while status == _NOT_READY:
-            await self._wait(poll, timeout)
+        try:
+            self.ready = False
+            self._start_timer(timeout)
+            text, size = data._ptr, u64(len(data))
+            poll = len(data) > _FITS_IN_SEND_BUFFER
             status = int(mysql_real_query_nonblocking(self._mysql, text, size))
-        self._check(status)
-        reply = Reply()
-        first = True
-        while True:
-            slot = Ptr[cobj](1)
-            slot[0] = cobj()
-            status = int(mysql_store_result_nonblocking(self._mysql, slot))
             while status == _NOT_READY:
-                await self._wait(False, timeout)
+                await self._wait(poll, timeout)
+                status = int(mysql_real_query_nonblocking(self._mysql, text, size))
+            self._check(status)
+            reply = Reply()
+            first = True
+            while True:
+                slot = Ptr[cobj](1)
+                slot[0] = cobj()
                 status = int(mysql_store_result_nonblocking(self._mysql, slot))
-            self._check(status)
-            if first:
+                while status == _NOT_READY:
+                    await self._wait(False, timeout)
+                    status = int(mysql_store_result_nonblocking(self._mysql, slot))
+                self._check(status)
+                if first:
+                    if slot[0]:
+                        _read(slot[0], reply)
+                    reply.affected_rows = int(mysql_affected_rows(self._mysql))
+                    reply.last_insert_id = int(mysql_insert_id(self._mysql))
+                    first = False
                 if slot[0]:
-                    _read(slot[0], reply)
-                reply.affected_rows = int(mysql_affected_rows(self._mysql))
-                reply.last_insert_id = int(mysql_insert_id(self._mysql))
-                first = False
-            if slot[0]:
-                mysql_free_result(slot[0])
-            # A stored procedure sends more results. They must be read before the
-            # connection can be used again.
-            if not mysql_more_results(self._mysql):
-                break
-            status = int(mysql_next_result_nonblocking(self._mysql))
-            while status == _NOT_READY:
-                await self._wait(False, timeout)
+                    mysql_free_result(slot[0])
+                # A stored procedure sends more results. They must be read before the
+                # connection can be used again.
+                if not mysql_more_results(self._mysql):
+                    break
                 status = int(mysql_next_result_nonblocking(self._mysql))
-            self._check(status)
-        self.ready = True
-        return reply
+                while status == _NOT_READY:
+                    await self._wait(False, timeout)
+                    status = int(mysql_next_result_nonblocking(self._mysql))
+                self._check(status)
+            self.ready = True
+            return reply
+        except QueryException as error:
+            error._add_statement("mysql", sql, params)
+            raise
 
     async def begin(self, timeout: float) -> Coroutine[Reply]:
         return await self.query("START TRANSACTION", [], timeout)
 
-    def transaction_ended(self, error: MySQLError) -> bool:
+    def transaction_ended(self, error: QueryException) -> bool:
         return error.code in _ENDS_TRANSACTION
 
     def close(self):
@@ -326,7 +338,7 @@ async def _connect(host: str, port: int, user: str, password: str, database: str
             if status != _NOT_READY:
                 break
             if loop.time() >= deadline:
-                raise MySQLTimeout(f"could not connect to {host}:{port} within {timeout:.1f} seconds")
+                raise QueryTimeoutException(f"could not connect to {host}:{port} within {timeout:.1f} seconds")
             await asyncio.sleep(_POLL_DELAY)
         conn._check(status)
         conn.ready = True

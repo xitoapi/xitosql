@@ -2,7 +2,7 @@
 classes, so everything that differs between databases is behind them."""
 from typing import List, Optional
 
-from .errors import MySQLError
+from .errors import QueryException
 from .sql import Param
 from .url import DatabaseConfig
 
@@ -53,10 +53,10 @@ class Connection:
 
     Methods that are not async run on the event loop, so they must return at once.
     The async ones must wait without blocking it, for example for a socket, or for
-    a thread that writes to one. All of them raise MySQLError for an error from the
-    database, MySQLTimeout when `timeout` seconds have passed, and ConnectionLost
-    when the connection failed. `ready` stays False after ConnectionLost, and after
-    MySQLTimeout unless the statement is known to have stopped.
+    a thread that writes to one. All of them raise the exceptions of errors.codon,
+    each driver from its own database's codes, with the statement that failed added
+    to them. `ready` stays False after LostConnectionException, and after
+    QueryTimeoutException unless the statement is known to have stopped.
     """
     # False while a statement runs, and for good if it did not finish. Only a
     # ready connection goes back to the pool; any other is closed.
@@ -90,7 +90,7 @@ class Connection:
     async def rollback(self, timeout: float) -> Coroutine[Reply]:
         return await self.query("ROLLBACK", [], timeout)
 
-    def transaction_ended(self, error: MySQLError) -> bool:
+    def transaction_ended(self, error: QueryException) -> bool:
         """Whether the database ended the whole transaction with this error, or may
         have, so that the next statement could run outside it. No more statements are
         sent then, except a rollback. Must not raise."""
@@ -109,9 +109,9 @@ class Driver:
         pass
 
     async def connect(self, config: DatabaseConfig, timeout: float) -> Coroutine[Connection]:
-        """Opens a connection without blocking the event loop. Raises ConnectionLost
-        if trying again can help, MySQLTimeout after `timeout` seconds, and
-        MySQLError otherwise, such as for a wrong password."""
+        """Opens a connection without blocking the event loop. Raises
+        LostConnectionException if trying again can help, QueryTimeoutException after
+        `timeout` seconds, and QueryException otherwise, such as for a wrong password."""
         raise NotImplementedError()
 
     def quote(self, name: str) -> str:
