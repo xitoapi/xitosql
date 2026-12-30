@@ -3,7 +3,7 @@ import os
 import time
 from typing import List, Optional
 from xito.loop import IOLoop
-from xitosql import ConnectionLost, Database, MySQLError, MySQLTimeout
+from xitosql import ConnectionLost, Database, MySQLError, MySQLTimeout, Param, Params
 
 HOST = os.getenv("DB_HOST", default="127.0.0.1")
 
@@ -518,6 +518,131 @@ async def test_duplicate_columns_and_positional_access(db):
 
     await db.execute("DROP TABLE IF EXISTS join_books, join_authors")
 
+async def query_posts(runner, author_id: Optional[int], published: Optional[bool],
+                      tags: Optional[List[str]], title: Optional[str], min_score: Optional[float]):
+    clauses: List[str] = []
+    params = Params()
+    if author_id is not None:
+        clauses.append("author_id = ?")
+        params.add(author_id)
+    if published is not None:
+        clauses.append("published = ?")
+        params.append(published)
+    if tags is not None:
+        clauses.append("tag IN (?)")
+        params.add(tags)
+    if title is not None:
+        clauses.append("title = ? COLLATE utf8mb4_bin")
+        params.add(title)
+    if min_score is not None:
+        clauses.append("score >= ?")
+        params.add(min_score)
+    sql = "SELECT id, title, tag, payload FROM posts"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY id"
+    return await runner.fetch(sql, params)
+
+async def test_dynamic_params(db):
+    await db.execute("DROP TABLE IF EXISTS posts")
+    await db.execute(
+        "CREATE TABLE posts ("
+        "id INT AUTO_INCREMENT PRIMARY KEY, "
+        "author_id INT NOT NULL, "
+        "title VARCHAR(100) NOT NULL, "
+        "published TINYINT(1) NOT NULL, "
+        "tag VARCHAR(50), "
+        "score DOUBLE, "
+        "payload VARBINARY(32))"
+    )
+
+    none_tag: Optional[str] = None
+    some_tag: Optional[str] = "news'\\"
+    insert_sql = "INSERT INTO posts (author_id, title, published, tag, score, payload) VALUES (?, ?, ?, ?, ?, ?)"
+
+    r1 = await db.execute(insert_sql, Params(1, "hello'\\", True, some_tag, 9.5, b"\x00\xff'"))
+    r2 = await db.execute(insert_sql, Params(1, "draft", False, none_tag, 3.0, b"\x01"))
+    assert r1.affected_rows == 1 and r2.affected_rows == 1
+
+    async with db.transaction() as tx:
+        r3 = await tx.execute(insert_sql, Params(2, "नेपाल 🎉", True, "tech", 7.25, b"\x02\x03"))
+        assert r3.affected_rows == 1
+        in_tx = await query_posts(tx, 2, True, ["tech", "news'\\"], None, 5.0)
+        assert [r.get_str("title") for r in in_tx] == ["नेपाल 🎉"]
+        await tx.commit()
+
+    all_rows = await query_posts(db, None, None, None, None, None)
+    assert len(all_rows) == 3
+    assert all_rows[0].get_bytes("payload") == b"\x00\xff'"
+    assert all_rows[1].is_null("tag")
+
+    by_author = await query_posts(db, 1, None, None, None, None)
+    assert [r.get_str("title") for r in by_author] == ["hello'\\", "draft"]
+
+    multi = await query_posts(db, 1, True, ["news'\\", "tech"], "hello'\\", 9.0)
+    assert [r.get_str("title") for r in multi] == ["hello'\\"]
+
+    empty_match = await query_posts(db, 1, True, ["tech"], None, None)
+    assert len(empty_match) == 0
+
+    update_params = Params(10.0, 1, True, ["news'\\"])
+    updated = await db.execute("UPDATE posts SET score = ? WHERE author_id = ? AND published = ? AND tag IN (?)",
+                               update_params)
+    assert updated.affected_rows == 1
+
+    async with db.transaction() as tx:
+        reusable = Params("\\' OR 1=1 -- ", "it's\\")
+        row_default = (await tx.fetch("SELECT ? a, ? b", reusable))[0]
+        assert row_default.get_str("a") == "\\' OR 1=1 -- "
+        assert row_default.get_str("b") == "it's\\"
+
+        await tx.execute("SET @old = @@sql_mode, SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')")
+        row_no_bs = (await tx.fetch("SELECT ? a, ? b", reusable))[0]
+        assert row_no_bs.get_str("a") == "\\' OR 1=1 -- "
+        assert row_no_bs.get_str("b") == "it's\\"
+        await tx.execute("SET SESSION sql_mode = @old")
+
+        row_again = (await tx.fetch("SELECT ? a, ? b", reusable))[0]
+        assert row_again.get_str("a") == "\\' OR 1=1 -- "
+        assert len(reusable) == 2
+
+        tx_upd = await tx.execute("UPDATE posts SET published = ? WHERE author_id = ? AND tag IS NULL",
+                                  Params(True, 1))
+        assert tx_upd.affected_rows == 1
+        await tx.rollback()
+
+    still_draft = await query_posts(db, 1, False, None, None, None)
+    assert [r.get_str("title") for r in still_draft] == ["draft"]
+
+    try:
+        await db.fetch("SELECT ? ?", Params(1), 2)
+        assert False
+    except TypeError:
+        pass
+
+    try:
+        await db.fetch("SELECT ?", Params())
+        assert False
+    except ValueError:
+        pass
+
+    victim = database(1)
+    old = await number(victim, "SELECT CONNECTION_ID() n")
+    killer = asyncio.create_task(kill_later(db, old))
+    retry_params = Params(1, "retry'\\")
+    retried = await victim.fetch(
+        "SELECT CONNECTION_ID() n, ? a, ? s FROM (SELECT SLEEP(0.5)) t",
+        retry_params,
+    )
+    await killer
+    assert retried[0].get_int("n") != old
+    assert retried[0].get_int("a") == 1
+    assert retried[0].get_str("s") == "retry'\\"
+    assert len(retry_params) == 2
+    victim.close()
+
+    await db.execute("DROP TABLE posts")
+
 async def main():
     db = database()
     await db.execute("DROP TABLE IF EXISTS items, digits")
@@ -529,6 +654,7 @@ async def main():
     await test_values(db)
     await test_optional_params(db)
     await test_duplicate_columns_and_positional_access(db)
+    await test_dynamic_params(db)
     await test_injection(db)
     await test_results(db)
     await test_large(db)

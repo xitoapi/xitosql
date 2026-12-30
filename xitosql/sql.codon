@@ -1,9 +1,131 @@
 """Puts values into SQL. MySQL's client library cannot run prepared statements
 without blocking, so values are written into the statement as literals."""
+import internal.static as static
 import math
-from typing import Optional
+from typing import List, Optional
+
+_KIND_NULL: Literal[int] = 0
+_KIND_BOOL: Literal[int] = 1
+_KIND_INT: Literal[int] = 2
+_KIND_FLOAT: Literal[int] = 3
+_KIND_STR: Literal[int] = 4
+_KIND_BYTES: Literal[int] = 5
+_KIND_LIST: Literal[int] = 6
+
+class Param:
+    _kind: int
+    _bool: bool
+    _int: int
+    _float: float
+    _str: str
+    _bytes: bytes
+    _items: Optional[List[Param]]
+
+    def __init__(self, value=None):
+        self._kind = _KIND_NULL
+        self._bool = False
+        self._int = 0
+        self._float = 0.0
+        self._str = ""
+        self._bytes = b""
+        self._items = None
+        self._set(value)
+
+    def _set(self, value):
+        if isinstance(value, Param):
+            self._kind = value._kind
+            self._bool = value._bool
+            self._int = value._int
+            self._float = value._float
+            self._str = value._str
+            self._bytes = value._bytes
+            self._items = value._items
+        elif isinstance(value, Optional):
+            if value is not None:
+                self._set(value.__val__())
+        elif value is None:
+            self._kind = _KIND_NULL
+        elif isinstance(value, bool):
+            self._kind = _KIND_BOOL
+            self._bool = value
+        elif isinstance(value, int):
+            self._kind = _KIND_INT
+            self._int = value
+        elif isinstance(value, float):
+            self._kind = _KIND_FLOAT
+            self._float = value
+        elif isinstance(value, str):
+            self._kind = _KIND_STR
+            self._str = value
+        elif isinstance(value, bytes):
+            self._kind = _KIND_BYTES
+            self._bytes = value
+        elif isinstance(value, list):
+            self._kind = _KIND_LIST
+            self._items = [Param(item) for item in value]
+        elif isinstance(value, Params):
+            raise TypeError("Params cannot be nested inside a Param")
+        else:
+            raise TypeError("cannot use this type in a query")
+
+class Params:
+    _items: List[Param]
+
+    def __init__(self, *values):
+        self._items = List[Param]()
+        for value in values:
+            self.add(value)
+
+    def add(self, value) -> Params:
+        self._items.append(Param(value))
+        return self
+
+    def append(self, value):
+        self._items.append(Param(value))
+
+    def extend(self, other: Params) -> Params:
+        for item in other._items:
+            self._items.append(item)
+        return self
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __bool__(self) -> bool:
+        return len(self._items) > 0
+
+    def __getitem__(self, index: int) -> Param:
+        return self._items[index]
+
+    def __iter__(self):
+        return iter(self._items)
+
+def _param_literal(param: Param, backslashes: bool) -> str:
+    kind = param._kind
+    if kind == _KIND_NULL:
+        return _literal(None, backslashes)
+    elif kind == _KIND_BOOL:
+        return _literal(param._bool, backslashes)
+    elif kind == _KIND_INT:
+        return _literal(param._int, backslashes)
+    elif kind == _KIND_FLOAT:
+        return _literal(param._float, backslashes)
+    elif kind == _KIND_STR:
+        return _literal(param._str, backslashes)
+    elif kind == _KIND_BYTES:
+        return _literal(param._bytes, backslashes)
+    elif kind == _KIND_LIST:
+        items = param._items
+        if items is None or not items:
+            raise ValueError("cannot use an empty list in a query")
+        return ",".join([_param_literal(item, backslashes) for item in items])
+    raise TypeError("cannot use this type in a query")
 
 def _literal(value, backslashes: bool) -> str:
+    if isinstance(value, Param):
+        return _param_literal(value, backslashes)
+    if isinstance(value, Params):
+        raise TypeError("Params must be passed as the sole parameter argument")
     if isinstance(value, Optional):
         return "NULL" if value is None else _literal(value.__val__(), backslashes)
     if value is None:
@@ -49,9 +171,15 @@ def _skip(sql: str, start: int, backslashes: bool) -> int:
         return end if close < 0 else close
     return start
 
+def _literals(backslashes: bool, *args) -> List[str]:
+    if static.len(args) == 1:
+        if isinstance(args[0], Params):
+            return [_param_literal(item, backslashes) for item in args[0]._items]
+    return [_literal(arg, backslashes) for arg in args]
+
 def bind(sql: str, backslashes: bool, *args) -> str:
     """Replaces each `?` outside strings, names and comments with a value."""
-    literals = [_literal(arg, backslashes) for arg in args]
+    literals = _literals(backslashes, *args)
     parts: list[str] = []
     used = copied = i = 0
     while i < len(sql):
