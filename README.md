@@ -21,6 +21,30 @@ XitoSQL is a compiled-only, non-blocking MySQL driver for [Xito](https://github.
 
 Documentation for XitoSQL and Xito can be found on the [FastAPI Startkit website](https://fastapi-startkit.github.io/docs/xito).
 
+## Changing and Deleting Models
+
+```python
+post = await Post.query().where("id", post_id).first()
+if post is not None:
+    await post.update(title="New title", body="New text")
+    await post.delete()
+
+await Post.query().where("user_id", 3).update(title="New title")
+await Post.query().where("user_id", 3).delete()
+
+await Post.query().update_all(title="New title")
+await Post.query().delete_all()
+```
+
+- **Result:** each call returns the number of rows that matched, and 0 if none did. A row that already had the new values counts too, unlike in `affected_rows` of `db.execute()`.
+- **Instances:** `post.update()` writes only the given fields, and changes them on `post` too. If the row is gone it returns 0 and leaves `post` as it was. `post.delete()` leaves the values of `post`. A relation that is already loaded is not loaded again when its key changes.
+- **Checked by the compiler:** the names and types of the fields. `None` is only for fields declared with `| None`. The primary key cannot be changed.
+- **Numbers and text:** `where()` refuses a number or a bool for a `str` or `bytes` field, because MySQL would read most texts as 0 and match them. For a `Param` this is a `TypeError` at run time.
+- **Field names:** a model cannot have a field named `update` or `delete`. Read and write such a column with `db.fetch()` and `db.execute()`.
+- **Whole table:** `update()` and `delete()` on a query without `where()` do not compile. Use `update_all()` and `delete_all()`.
+- **Order, limit and relations:** a query with `with_()`, `order_by()`, `limit()` or `offset()` raises `ValueError` instead of changing rows.
+- **Children:** deleting a parent does not delete its `HasMany` rows. If a foreign key forbids the deletion, it raises `QueryException`.
+
 ## Contributing
 
 Contributions are welcome. Please open an [issue](https://github.com/xitoapi/xitosql/issues) to discuss a change before sending a pull request.

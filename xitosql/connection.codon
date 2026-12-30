@@ -20,6 +20,9 @@ class Reply:
     column_names: List[str]
     rows: List[List[Optional[bytes]]]
     affected_rows: int
+    # The rows that the WHERE of an UPDATE or DELETE matched. An UPDATE counts a row
+    # that already had the new values too, which `affected_rows` may leave out.
+    matched_rows: int
     # 0 where the database does not report one; `Driver.created_key` does not need it.
     last_insert_id: int
 
@@ -28,6 +31,7 @@ class Reply:
         self.column_names = []
         self.rows = []
         self.affected_rows = 0
+        self.matched_rows = 0
         self.last_insert_id = 0
 
     def _add_column(self, name: str):

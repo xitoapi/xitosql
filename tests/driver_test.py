@@ -44,6 +44,8 @@ class FakeConnection(Connection):
             reply._add_column("id")
             reply._add_column("text")
             reply.rows.append([Optional[bytes](b"42"), None])
+        elif sql.startswith(("UPDATE", "DELETE")):
+            reply.matched_rows = 3
         return reply
 
     def transaction_ended(self, error: MySQLError) -> bool:
@@ -181,6 +183,27 @@ async def test_models_use_the_driver():
     ]
     db.close()
 
+async def test_changes_use_the_driver():
+    db, driver = fake_database()
+    Model.use(db)
+    note = await Note.query().create(text="x")
+    driver.log.clear()
+    assert await note.update(text="y") == 3, "the rows that the driver matched"
+    assert await note.delete() == 3
+    assert await Note.query().where("text", None).where("id", 1).update(text="z") == 3
+    assert await Note.query().where("text", "z").delete() == 3
+    assert await Note.query().update_all(text=None) == 3
+    assert await Note.query().delete_all() == 3
+    assert driver.log == [
+        'UPDATE "notes" SET "text" = ? WHERE "id" = ? [2]',
+        'DELETE FROM "notes" WHERE "id" = ? [1]',
+        'UPDATE "notes" SET "text" = ? WHERE "text" IS NOT DISTINCT FROM ? AND "id" = ? [3]',
+        'DELETE FROM "notes" WHERE "text" = ? [1]',
+        'UPDATE "notes" SET "text" = ? [1]',
+        'DELETE FROM "notes" [0]',
+    ]
+    db.close()
+
 async def test_only_reads_run_again():
     db, driver = fake_database()
     driver.losses.append(1)
@@ -267,6 +290,7 @@ async def test_failed_rollback_closes_the_connection():
 
 async def main():
     await test_models_use_the_driver()
+    await test_changes_use_the_driver()
     await test_only_reads_run_again()
     await test_transaction_ended_by_an_error()
     await test_finished_transactions_send_nothing_more()

@@ -1,6 +1,7 @@
+import asyncio
 import os
 from xito.loop import IOLoop
-from xitosql import BelongsTo, Database, Field, HasMany, Model, MySQLError, Param, UniqueConstraintViolationException
+from xitosql import BelongsTo, Database, Field, HasMany, Model, MySQLError, Param, QueryException, UniqueConstraintViolationException
 
 class Post(Model):
     id: int = Field(primary_key=True)
@@ -35,6 +36,20 @@ class Setting(Model):
 class Locale(Model):
     code: str = Field(default="", primary_key=True)
     number: int | None
+
+class Reading(Model):
+    id: int
+    value: float | None
+    note: str | None
+
+class Author(Model):
+    id: int
+    name: str
+
+class Book(Model):
+    id: int
+    author_id: int
+    title: str
 
 class Category(Model):
     id: int
@@ -113,7 +128,7 @@ async def test_no_database():
         assert "Model.use" in str(e)
 
 async def create_tables(db):
-    for table in ("users", "posts", "review_logs", "settings", "locales"):
+    for table in ("books", "authors", "readings", "users", "posts", "review_logs", "settings", "locales"):
         await db.execute(f"DROP TABLE IF EXISTS {table}")
     await db.execute("CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100))")
     await db.execute("CREATE TABLE posts (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT, title VARCHAR(100))")
@@ -121,6 +136,10 @@ async def create_tables(db):
                      "active BOOL NOT NULL, data BLOB, status VARCHAR(20) NOT NULL DEFAULT 'new')")
 
     await db.execute("CREATE TABLE settings (id INT PRIMARY KEY, value VARCHAR(20))")
+    await db.execute("CREATE TABLE readings (id INT AUTO_INCREMENT PRIMARY KEY, value DOUBLE, note VARCHAR(20))")
+    await db.execute("CREATE TABLE authors (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL)")
+    await db.execute("CREATE TABLE books (id INT AUTO_INCREMENT PRIMARY KEY, author_id INT NOT NULL, "
+                     "title VARCHAR(100) NOT NULL, FOREIGN KEY (author_id) REFERENCES authors (id))")
     await db.execute("CREATE TABLE locales (code VARCHAR(5) PRIMARY KEY, number INT AUTO_INCREMENT UNIQUE)")
 
 async def test_create(db):
@@ -304,6 +323,184 @@ async def test_page_with_relations(db):
     last = await query.offset(0).first()
     assert last is not None and last.id == 23 and last.user is not None
 
+async def names():
+    return [str(u.name) if u.name is not None else "-" for u in await User.query().order_by("id").get()]
+
+async def test_update_an_instance(db):
+    await seed(db)
+    user = await User.query().where("id", 2).with_(User.posts).first()
+    assert await user.update(name="new") == 1
+    assert user.name == "new" and user.id == 2 and titles(user) == ["only"]
+    assert await names() == ["none", "new", "many"]
+    post = await Post.query().where("id", 1).first()
+    assert await post.update(title=None, user_id=3) == 1
+    assert post.title is None and post.user_id == 3
+    post = await Post.query().where("id", 1).first()
+    assert post.title is None and post.user_id == 3
+
+async def test_update_of_optional_fields(db):
+    user = await User.query().where("id", 1).first()
+    name: str | None = "given"
+    await user.update(name=name)
+    assert user.name == "given" and (await names())[0] == "given"
+    name = None
+    await user.update(name=name)
+    assert user.name is None and (await names())[0] == "-"
+
+async def test_update_an_instance_that_is_gone(db):
+    user = await User.query().where("id", 1).first()
+    await db.execute("DELETE FROM users WHERE id = 1")
+    assert await user.update(name="late") == 0
+    assert user.name is None, "the object keeps its values"
+    assert await User.query().count() == 2
+
+async def test_update_every_type():
+    log = await ReviewLog.query().create(code="u", status="new")
+    assert await log.update(score=3, active=False, data=b"\x00'\xff", status="it's \\ ? `x`") == 1
+    for found in (log, await ReviewLog.query().where("code", "u").first()):
+        assert found.score == 3.0 and not found.active and found.data == b"\x00'\xff"
+        assert found.status == "it's \\ ? `x`"
+    assert await ReviewLog.query().where("code", "a").count() == 1
+    reading = await Reading.query().create()
+    whole: int | None = 7
+    await reading.update(value=whole)
+    assert reading.value == 7.0 and (await Reading.query().first()).value == 7.0
+    whole = None
+    await reading.update(value=whole)
+    assert reading.value is None and (await Reading.query().first()).value is None
+    await reading.update(value=2)
+    assert reading.value == 2.0 and (await Reading.query().first()).value == 2.0
+
+async def test_update_a_query(db):
+    await seed(db)
+    assert await Post.query().where("user_id", 3).update(title="x") == 2
+    assert [str(p.title) for p in await Post.query().order_by("id").get()] == ["only", "x", "x"]
+    assert await Post.query().where("user_id", 3).where("id", 2).update(title=None) == 1
+    assert await Post.query().where("title", None).update(title="was null", user_id=1) == 1
+    assert await Post.query().where("title", "x").update(title="y") == 1, "the changed column is in where()"
+    assert await Post.query().where("user_id", 99).update(title="z") == 0
+    assert [str(p.title) for p in await Post.query().order_by("id").get()] == ["only", "was null", "y"]
+
+async def test_update_counts_matched_rows(db):
+    await seed(db)
+    user = await User.query().where("id", 2).first()
+    assert await user.update(name="one") == 1, "the same value"
+    assert await User.query().where("name", "one").update(name="one") == 1
+    assert await User.query().update_all(name="one") == 3, "one of them did not change"
+    assert (await db.execute("UPDATE users SET name = ?", "one")).affected_rows == 0
+
+async def test_matched_rows_in_other_languages():
+    db = Database(host=os.getenv("DB_HOST", default="127.0.0.1"), port=int(os.getenv("DB_PORT", default="3306")),
+                  password=os.getenv("DB_PASSWORD", default=""), database="xito_test", pool_size=1)
+    for language in ("de_DE", "ja_JP", "ru_RU"):
+        await db.execute("SET SESSION lc_messages = ?", language)
+        reply = await db._run("UPDATE users SET name = 'one'")
+        assert reply.matched_rows == 3 and reply.affected_rows == 0
+        assert (await db._run("DELETE FROM users WHERE id = 99")).matched_rows == 0, "not the count of the update"
+    db.close()
+
+async def test_delete(db):
+    await seed(db)
+    user = await User.query().where("id", 2).first()
+    assert await user.delete() == 1
+    assert user.name == "one", "the object keeps its values"
+    assert await user.delete() == 0
+    assert ids(await User.query().order_by("id").get()) == [1, 3]
+    assert await Post.query().where("user_id", 3).delete() == 2
+    assert await Post.query().where("user_id", 3).delete() == 0
+    assert ids(await Post.query().get()) == [1]
+    log = await ReviewLog.query().where("code", "u").first()
+    assert await log.delete() == 1
+    assert await ReviewLog.query().where("code", "u").count() == 0
+
+async def test_change_the_whole_table(db):
+    await seed(db)
+    assert await Post.query().update_all(title="all") == 3
+    assert await Post.query().where("title", "all").count() == 3
+    assert await Post.query().delete_all() == 3
+    assert await Post.query().delete_all() == 0
+    assert await Post.query().update_all(title="none") == 0
+
+async def expect_refused(method: str, change):
+    try:
+        await change
+        assert False
+    except ValueError as e:
+        assert str(e) == f"{method}() cannot follow with_(), order_by(), limit() or offset()", str(e)
+
+async def test_queries_that_cannot_change_rows(db):
+    await seed(db)
+    for query in (User.query().where("id", 1).with_(User.posts), User.query().where("id", 1).order_by("id"),
+                  User.query().where("id", 1).limit(0), User.query().where("id", 1).offset(1)):
+        await expect_refused("update", query.update(name="x"))
+        await expect_refused("delete", query.delete())
+    for query in (User.query().with_(User.posts), User.query().order_by("id"), User.query().limit(1),
+                  User.query().offset(1)):
+        await expect_refused("update_all", query.update_all(name="x"))
+        await expect_refused("delete_all", query.delete_all())
+    assert await names() == ["none", "one", "many"]
+
+async def test_foreign_keys():
+    author = await Author.query().create(name="a")
+    book = await Book.query().create(author_id=author.id, title="b")
+    try:
+        await author.delete()
+        assert False
+    except QueryException as e:
+        assert e.code == 1451
+    assert await Author.query().count() == 1 and await Book.query().count() == 1
+    try:
+        await book.update(author_id=99)
+        assert False
+    except QueryException as e:
+        assert e.code == 1452
+    assert book.author_id == author.id, "a failed update leaves the object"
+    assert await book.delete() == 1 and await author.delete() == 1
+
+async def test_numbers_do_not_match_text(db):
+    await seed(db)
+    for value in (Param(0), Param(0.0), Param(False)):
+        try:
+            User.query().where("name", value)
+            assert False
+        except TypeError as e:
+            assert str(e) == "'name' of 'User' is text, so where() needs a str", str(e)
+        try:
+            ReviewLog.query().where("data", value)
+            assert False
+        except TypeError as e:
+            assert str(e) == "'data' of 'ReviewLog' is bytes, so where() needs bytes or a str", str(e)
+    await User.query().where("id", 1).update(name="0")
+    assert await User.query().where("name", Param("0")).where("id", Param(1)).delete() == 1
+    await ReviewLog.query().update_all(data=b"x")
+    assert await ReviewLog.query().where("data", b"y").delete() == 0
+    assert await ReviewLog.query().where("data", Param(b"x")).count() == await ReviewLog.query().where("data", "x").count()
+
+async def rename(id: int, name: str):
+    user = await User.query().where("id", id).first()
+    return await user.update(name=name)
+
+async def test_concurrent_changes(db):
+    await db.execute("TRUNCATE users")
+    await db.execute("TRUNCATE readings")
+    for n in range(50):
+        await User.query().create(name="old")
+    changes = [asyncio.create_task(rename(n % 50 + 1, f"name {n % 50 + 1}")) for n in range(200)]
+    for change in changes:
+        assert await change == 1
+    assert await names() == [f"name {n}" for n in range(1, 51)]
+    await Reading.query().create()
+    first = await Reading.query().first()
+    second = await Reading.query().first()
+    await asyncio.gather(first.update(value=1.5), second.update(note="kept"))
+    reading = await Reading.query().first()
+    assert reading.value == 1.5 and reading.note == "kept", "only the given fields are written"
+    deletes = [asyncio.create_task(reading.delete()) for _ in range(20)]
+    deleted = 0
+    for delete in deletes:
+        deleted += await delete
+    assert deleted == 1
+
 async def main():
     await test_no_database()
     db = Database(host=os.getenv("DB_HOST", default="127.0.0.1"), port=int(os.getenv("DB_PORT", default="3306")),
@@ -323,6 +520,19 @@ async def main():
     await test_limit_and_offset(db)
     await test_count(db)
     await test_page_with_relations(db)
+    await test_update_an_instance(db)
+    await test_update_of_optional_fields(db)
+    await test_update_an_instance_that_is_gone(db)
+    await test_update_every_type()
+    await test_update_a_query(db)
+    await test_update_counts_matched_rows(db)
+    await test_matched_rows_in_other_languages()
+    await test_delete(db)
+    await test_change_the_whole_table(db)
+    await test_queries_that_cannot_change_rows(db)
+    await test_foreign_keys()
+    await test_numbers_do_not_match_text(db)
+    await test_concurrent_changes(db)
     db.close()
 
 test_table_names()
