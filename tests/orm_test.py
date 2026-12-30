@@ -70,6 +70,41 @@ def test_where_leaves_the_original_query():
     base.where("id", 1)
     assert base._select() == "SELECT `id`, `name` FROM `users`"
 
+USERS = "SELECT `id`, `name` FROM `users`"
+
+def test_order_and_limit_sql():
+    assert User.query().order_by("id")._select() == USERS + " ORDER BY `id` ASC"
+    assert (User.query().order_by("name", "desc").order_by("id", "asc")._select()
+            == USERS + " ORDER BY `name` DESC, `id` ASC")
+    assert User.query().limit(10)._select() == USERS + " LIMIT 10"
+    assert User.query().limit(0)._select() == USERS + " LIMIT 0"
+    assert User.query().limit(10).limit(5).offset(20).offset(0)._select() == USERS + " LIMIT 5"
+    assert User.query().offset(3)._select() == USERS + " LIMIT 9223372036854775807 OFFSET 3"
+    query = User.query().offset(20).limit(10).order_by("id").with_(User.posts).where("name", "a")
+    assert query._select() == USERS + " WHERE `name` = ? ORDER BY `id` ASC LIMIT 10 OFFSET 20"
+    assert query._args == ("a",) and query._relations == ["posts"]
+
+def test_order_and_limit_keep_the_type_and_the_original_query():
+    base = User.query().where("name", "a")
+    query = base
+    for wanted in (False, True):
+        if wanted:
+            query = query.order_by("id", "desc").limit(2).offset(1).with_(User.posts)
+    assert query._select() == USERS + " WHERE `name` = ? ORDER BY `id` DESC LIMIT 2 OFFSET 1"
+    assert base._select() == USERS + " WHERE `name` = ?" and base._relations == []
+
+def test_negative_limit_and_offset():
+    try:
+        User.query().limit(-1)
+        assert False
+    except ValueError as e:
+        assert "limit() needs a number that is not negative, not -1" in str(e)
+    try:
+        User.query().offset(-5)
+        assert False
+    except ValueError as e:
+        assert "offset() needs a number that is not negative, not -5" in str(e)
+
 async def test_no_database():
     try:
         await User.query().get()
@@ -200,6 +235,70 @@ async def test_belongs_to(db):
     await post.with_(PostWithUser.user).get()
     assert post.user.id == 2
 
+def ids(models) -> list[int]:
+    return [m.id for m in models]
+
+async def test_order_by(db):
+    await db.execute("TRUNCATE users")
+    for name in ("b", "a", "b", "c", "a"):
+        await User.query().create(name=name)
+    assert ids(await User.query().order_by("id").get()) == [1, 2, 3, 4, 5]
+    assert ids(await User.query().order_by("id", "desc").get()) == [5, 4, 3, 2, 1]
+    assert ids(await User.query().order_by("name").order_by("id").get()) == [2, 5, 1, 3, 4]
+    assert ids(await User.query().order_by("name").order_by("id", "desc").get()) == [5, 2, 3, 1, 4]
+    assert ids(await User.query().order_by("name", "desc").order_by("id").get()) == [4, 1, 3, 2, 5]
+    assert ids(await User.query().where("name", "b").order_by("id", "desc").get()) == [3, 1]
+    last = await User.query().order_by("id", "desc").first()
+    assert last is not None and last.id == 5
+
+async def test_limit_and_offset(db):
+    query = User.query().order_by("id")
+    assert ids(await query.limit(2).get()) == [1, 2]
+    assert ids(await query.limit(2).offset(2).get()) == [3, 4]
+    assert ids(await query.limit(2).offset(4).get()) == [5]
+    assert ids(await query.limit(2).offset(99).get()) == []
+    assert ids(await query.offset(3).get()) == [4, 5]
+    assert ids(await query.limit(0).get()) == []
+    largest = 9223372036854775807
+    assert ids(await query.limit(largest).offset(4).get()) == [5]
+    assert ids(await query.limit(largest).offset(largest).get()) == []
+    assert ids(await query.where("name", "a").limit(1).offset(1).get()) == [5]
+    third = await query.limit(2).offset(2).first()
+    assert third is not None and third.id == 3
+    assert (await query.offset(5).first()) is None
+
+async def test_count(db):
+    assert await User.query().count() == 5
+    assert await User.query().where("name", "b").count() == 2
+    assert await User.query().where("name", "z").count() == 0
+    assert await User.query().where("name", None).count() == 0
+    await User.query().create()
+    assert await User.query().where("name", None).count() == 1
+    page = User.query().with_(User.posts).order_by("name").limit(2).offset(4)
+    assert await page.count() == 6, "counts the rows of all pages"
+    await db.execute("TRUNCATE users")
+    assert await User.query().count() == 0
+    assert ids(await User.query().order_by("id").limit(2).offset(2).get()) == []
+
+async def selects(db):
+    return (await db.fetch("SHOW SESSION STATUS LIKE 'Com_select'"))[0].get_int(1)
+
+async def test_page_with_relations(db):
+    await seed(db)
+    for n in range(20):
+        await Post.query().create(user_id=n % 3 + 1, title=f"post {n}")
+    query = PostWithUser.query().with_(PostWithUser.user).order_by("id", "desc").limit(10).offset(10)
+    before = await selects(db)
+    posts = await query.get()
+    assert await selects(db) - before == 2, "one query for the page and one for its users"
+    assert ids(posts) == list(range(13, 3, -1))
+    assert all(p.user is not None and p.user.id == p.user_id for p in posts)
+    assert await query.count() == 23
+    users = await User.query().with_(User.posts).order_by("id", "desc").limit(1).offset(1).get()
+    assert ids(users) == [2] and len(titles(users[0])) == 8
+    last = await query.offset(0).first()
+    assert last is not None and last.id == 23 and last.user is not None
+
 async def main():
     await test_no_database()
     db = Database(host=os.getenv("DB_HOST", default="127.0.0.1"), port=int(os.getenv("DB_PORT", default="3306")),
@@ -215,6 +314,10 @@ async def main():
     await test_has_many(db)
     await test_with_on_an_instance(db)
     await test_belongs_to(db)
+    await test_order_by(db)
+    await test_limit_and_offset(db)
+    await test_count(db)
+    await test_page_with_relations(db)
     db.close()
 
 test_table_names()
@@ -222,5 +325,8 @@ test_where_sql()
 test_where_param_sql()
 test_where_rejects_a_list_in_a_param()
 test_where_leaves_the_original_query()
+test_order_and_limit_sql()
+test_order_and_limit_keep_the_type_and_the_original_query()
+test_negative_limit_and_offset()
 IOLoop().run(main())
 print("orm_test ok")

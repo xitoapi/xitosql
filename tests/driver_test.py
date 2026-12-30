@@ -124,11 +124,16 @@ async def test_models_use_the_driver():
     Model.use(db)
     assert before._select() == 'SELECT "id", "text" FROM "notes" WHERE "text" IS NOT DISTINCT FROM ?'
     assert Note.query().where("id", 1)._select() == 'SELECT "id", "text" FROM "notes" WHERE "id" = ?'
+    page = Note.query().where("id", 1).order_by("text", "desc").order_by("id").limit(5).offset(10)
+    assert page._select() == ('SELECT "id", "text" FROM "notes" WHERE "id" = ? '
+                              'ORDER BY "text" DESC, "id" ASC LIMIT 5 OFFSET 10')
+    await page.count()
+    assert driver.log == ["connect", 'SELECT COUNT(*) FROM "notes" WHERE "id" = ? [1]']
+    driver.log.clear()
     assert (await Note.query().create()).id == 42
     assert (await Note.query().create(text="x")).id == 42
     read = 'SELECT "id", "text" FROM "notes" WHERE "id" = ? [1]'
     assert driver.log == [
-        "connect",
         'INSERT INTO "notes" DEFAULT VALUES RETURNING "id" [0]', read,
         'INSERT INTO "notes" ("text") VALUES (?) RETURNING "id" [1]', read,
     ]
