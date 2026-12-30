@@ -52,8 +52,10 @@ from C import LIB.mysql_close(cobj) -> None
 from C import recv(i32, cobj, int, i32) -> int
 from C import shutdown(i32, i32) -> i32
 
-# MySQL ends the whole transaction on a deadlock, and can on a lock timeout.
-_ENDS_TRANSACTION = (1205, 1213)
+# MySQL ends the whole transaction on a deadlock and when its lock table is full. On
+# a lock timeout it does so only with innodb_rollback_on_timeout, and otherwise
+# leaves the transaction open.
+_ENDS_TRANSACTION = (1205, 1206, 1213)
 
 _NOT_READY: Literal[int] = 1
 _FAILED: Literal[int] = 2

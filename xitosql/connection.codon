@@ -91,13 +91,15 @@ class Connection:
         return await self.query("ROLLBACK", [], timeout)
 
     def transaction_ended(self, error: MySQLError) -> bool:
-        """Whether the database ended the whole transaction with this error, so that
-        the next statement would run outside it. Must not raise."""
+        """Whether the database ended the whole transaction with this error, or may
+        have, so that the next statement could run outside it. No more statements are
+        sent then, except a rollback. Must not raise."""
         raise NotImplementedError()
 
     def close(self):
         """Closes the connection, even while a statement that timed out or was
-        cancelled still runs. Can be called twice. Must not raise."""
+        cancelled still runs. `ready` is False from then on. Can be called twice.
+        Must not raise."""
         raise NotImplementedError()
 
 class Driver:
